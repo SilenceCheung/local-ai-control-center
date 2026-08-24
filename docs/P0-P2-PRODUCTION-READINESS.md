@@ -1,6 +1,6 @@
 # P0–P2 Production Readiness
 
-更新：2026-08-21。本文区分“代码已实现”和“27B 真机已验收”，不把单次可调用当作生产可用。
+更新：2026-08-23 夜（64K 协议改完后复测）。本文区分“代码已实现”和“27B 真机已验收”，不把单次可调用当作生产可用。v0.5.1-agent 已拆 429 口径。生产力签字只认 `docs/AGENT-PRODUCTIVITY-EVIDENCE.md`（本轮 **signed_through=L5**，`v051_eligible=true`，`long_run_signed=true`，L6 3/3；硬 Metal 取消未宣称）。`docs/SOAK-EVIDENCE-2026-08-23.md` 与 08-21 `PRODUCTION-AGENT-VALIDATION.md` 不是生产签名。
 
 ## 1. 生产目标
 
@@ -8,9 +8,10 @@
 
 默认 `production` 配方：
 
-- 单次输出最多 4096 tokens；请求更大时在网关收敛，并返回 `X-LocalAI-Max-Tokens`。
+- 单次输出最多 4096 tokens；请求更大时在网关收敛，并返回 `X-LocalAI-Max-Tokens`。**新建文件**类大产出（HTML/Python/markdown 都算同一类）可自动升到 `artifact`（8192 / 450s）。普通「修 foo.py」不升档。Settings「Agent 单轮输出预算」是推荐的 `CLAUDE_CODE_MAX_OUTPUT_TOKENS`（默认配置 4096 时仍推荐 **8192**），不要设 64000。Claude「超过 64000 输出 token」是客户端输出帽，不是 App 最大上下文。
 - 工具任务关闭隐藏 thinking，优先快速产出工具调用。
-- 单 MLX 槽、最多 2 个等待、等待 60 秒；过载快速返回本地结构化错误。
+- 裁预算时向 system 注入作业约束。`finish_reason=length` 记为 `budget_exhausted`，不是错误。空目录 glob nomatch 不是网关故障。
+- 单 MLX 槽、最多 2 个等待、等待默认 300 秒（与 production deadline 对齐，并可继承占槽剩余截止）；过载返回可区分的 `local_queue_full` / `local_queue_timeout`。
 - 完全相同的活动请求返回 HTTP 409 `duplicate_inflight`，不会因客户端 retry 再排一份。
 - 300 秒 deadline；活动请求可从 App 或 API 取消。
 
@@ -31,10 +32,11 @@
 | 下载误删与状态误判止血 | 代码完成、实机通过 | 下载页无整目录删除；外部 `.part` 不再被认领；legacy 完成态自动对账；完整删除需 scope + 精确模型名 |
 | 请求预算 / tool thinking | 代码完成、自动测试通过 | 32000 类请求在 production 实际为 4096；tool thinking=false |
 | 去重 / 有界排队 | 代码完成、自动测试通过 | 两个相同并发仅一个进引擎；另一个 409；不同请求仍串行 |
-| Claude reasoning / usage / stop reason | 代码完成、自动测试通过 | thinking block、非零输入估算、引擎输出 usage、`max_tokens` stop |
+| Claude reasoning / usage / stop reason | 代码完成、自动测试通过 | thinking block、非零输入估算、引擎输出 usage。未裁剪 `length` → `max_tokens`；网关已裁剪 → `end_turn`（避免 Claude 报 64k） |
 | App 活动请求观测与取消 | 代码完成、Swift build 通过 | 每 2 秒刷新；显示 Agent、输入、工具、预算、elapsed、cache |
-| 硬取消 Metal generation | 待真机门禁 | 当前通过关闭 upstream best effort；上游无公开 interrupt API |
-| 27B Agent soak | 已解阻，但当前未通过 | Target 已恢复；本次实时回归有 3 个工具循环请求返回 429 `local_queue_full`，尚未完成 20 回合/2 小时门禁 |
+| App 错误真相与恢复 | 代码完成、Swift 4/4 通过 | schema 错误显示 endpoint/字段且不冒充离线；健康轮询清旧错误；页面局部错误不污染 Runtime popover |
+| 硬取消 Metal generation | **不宣称** | dflash-mlx 0.1.10 / mlx_lm `ctx.stop()` 只在生成结束后的 finally。cancel API 明确 `hard_cancel=false`。冷 prefill 实测槽空 32s |
+| 27B Agent soak | 2026-08-23 真机 L0–L5 通过 | `scripts/productivity_matrix.py` → `signed_through=L5`。P0：Claude/`ccb`、Codex、Grok、OpenCode 各 yard 4/4。Codex 首轮因 `role: developer` 撞引擎 404，sanitize 映射后复测通过。硬 Metal 取消仍未宣称 |
 
 ### 当前恢复证据（2026-08-21，提交 `011cd8d`）
 
@@ -46,15 +48,25 @@
 
 ## 4. Target 恢复后的强制验收矩阵
 
-1. 配方启动证据：Target、Draft、`w4:gs64`、`mode_used=dflash`、接受率均来自本次进程和本次请求。
-2. 冷/热 20K：同一固定前缀各跑一次；记录 TTFT、physical/restored prefill、cache status、decode tok/s。热请求必须命中恢复，不能只看总 tok/s。
-3. Claude Code：真实仓库完成 read → edit → test → fix → test；验证 thinking/tool_use/tool_result、usage、stop reason，连续 20 回合无 429 retry storm。
-4. Grok Build：覆盖辅助请求 + 主任务并发；重复主请求只能有一个运行；工具循环完成。
-5. OpenCode 与 Codex：各完成同一 fixture 的读写和测试闭环；不得只做 `hi`。
-6. 取消：prefill、decode、queued 三阶段分别取消；10 秒内请求从 inflight 消失且下一任务能进入引擎。若 Metal 仍持续，P1 判失败并实现 pinned runtime interrupt。
-7. Soak：至少 2 小时、100 个混合请求；无 runtime crash、无永久占槽、无队列计数泄漏。P95 queue wait 和 TTFT 分冷/热报告。
-8. 缓存压力：记录 L1/L2 占用、命中、淘汰与磁盘余量；50GB L2 接近满时仍能回收，不得让下载目录或系统盘失控。
+| # | 项 | 2026-08-23 状态 | 证据 |
+|---|---|---|---|
+| 1 | 配方启动：Target、Draft、`w4:gs64`、`mode_used=dflash` | **已有**（官方 DFlash2 真机） | `AGENT-PRODUCTIVITY-EVIDENCE.md` L0；`/health` alias `Qwen3.8-27B-4bit` |
+| 2 | 冷/热前缀可观测（physical/restored、cache_status） | **部分**：P0 真机请求带 COLD/WARM；固定 20K A/B 对照未单独成文 | gateway `recent_requests` |
+| 3 | Claude/`ccb` 真实仓库 read→edit→test | **已有**（yard 4/4） | L3 `claude-code` |
+| 4 | Grok 辅助+主任务 + yard | **已有**（yard 4/4） | L3 `grok` |
+| 5 | OpenCode 与 Codex 同一 yard | **已有**（各 4/4；Codex 经 `developer`→`system`） | L3 `opencode` / `codex` |
+| 6 | 取消：queued / prefill / decode 三阶段；10s 内槽空 | **晚间重跑**：queued pass（409）；prefill **slow 45.2s** + `drain_timeout` + 引擎仍忙；decode 槽 8.2s 仍 `engine_busy`。硬 Metal 未宣称 | `AGENT-PRODUCTIVITY-EVIDENCE.md` L5 |
+| 7 | ≥2 小时 / 100 混合 soak | **未做** | — |
+| 8 | L2 缓存压力与回收 | **未做** | — |
+| 9 | 任务完成（一类）：空目录新建文件必须落盘 | **2026-08-23 晚真机 3/3**：`empty_write_py` / `empty_write_html` / `empty_glob_recover`。L3 yard 仍覆盖改已有仓库 | `AGENT-PRODUCTIVITY-EVIDENCE.md` L6 |
 
 ## 5. 发布判定
 
-只有以上 1–8 全部形成同一 build、同一 runtime commit、同一模型文件的证据，才标记“生产力级通过”。当前结论是：Target/Draft 与配方已恢复，下载状态修复和非实时门禁通过；实时 Agent 队列仍出现 429，硬取消、连续 20 回合与两小时 soak 均未签字，尚不能宣称最终生产验收完成。
+1–8 全部形成同一 build、同一 runtime commit、同一模型文件的证据，才标记「生产力级通过」。
+
+**当前结论（2026-08-23）**
+
+- 日用协议 + 四家 P0 yard：`signed_through=L5`，`v051_eligible=true`，`long_run_signed=true`（L4=20 次短补全，不是 2 小时 soak）。
+- 硬 Metal 取消、2 小时 soak、L2 压测 **未宣称**。
+- 不得把 L5 软取消写成「10 秒硬停」；不得把 L4 写成长期 soak。
+- L6 create-file 类晚间真机 3/3 已签。仍不得把 Metal 软取消或 2h soak 写成已过。

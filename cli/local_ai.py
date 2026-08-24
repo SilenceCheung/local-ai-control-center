@@ -8,6 +8,7 @@ running, start/stop fall back to direct process management.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import time
@@ -79,6 +80,121 @@ def cmd_restart() -> int:
     return 0 if d["status"] == "running" else 1
 
 
+def _listen_pid(port: int) -> int | None:
+    check = subprocess.run(
+        ["lsof", f"-tiTCP:{port}", "-sTCP:LISTEN"],
+        capture_output=True, text=True,
+    )
+    for line in (check.stdout or "").split():
+        try:
+            return int(line)
+        except ValueError:
+            continue
+    return None
+
+
+def _launchd_gateway_loaded() -> bool:
+    uid = os.getuid()
+    label = "com.localai.controlcenter.gateway"
+    listed = subprocess.run(
+        ["launchctl", "list", label],
+        capture_output=True, text=True,
+    )
+    if listed.returncode == 0:
+        return True
+    printed = subprocess.run(
+        ["launchctl", "print", f"gui/{uid}/{label}"],
+        capture_output=True, text=True,
+    )
+    return printed.returncode == 0
+
+
+def _gateway_health(timeout: float = 2.0) -> dict:
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:8080/health", timeout=timeout) as r:
+            return json.loads(r.read())
+    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError):
+        return {}
+
+
+def _wait_listen(port: int, timeout_s: float = 20.0) -> int | None:
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        pid = _listen_pid(port)
+        if pid is not None:
+            return pid
+        time.sleep(0.2)
+    return None
+
+
+def _start_gateway_process() -> None:
+    logs = PROJECT_ROOT / "logs"
+    logs.mkdir(exist_ok=True)
+    logf = open(logs / "gateway.log", "a")
+    subprocess.Popen(
+        [str(VENV_PY), "-m", "uvicorn", "backend.gateway:app",
+         "--host", "127.0.0.1", "--port", "8080"],
+        cwd=str(PROJECT_ROOT), stdout=logf, stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+
+
+def cmd_restart_gateway() -> int:
+    """Restart 8080 only. Never signals 18080 / the loaded 27B process."""
+    runtime_before = _listen_pid(18080)
+    if runtime_before is None:
+        print("error: runtime 18080 is not listening — refusing to touch 8080", file=sys.stderr)
+        return 2
+    old_gateway = _listen_pid(8080)
+    print(f"runtime 18080 : pid {runtime_before} (must survive)")
+    print(f"gateway 8080  : pid {old_gateway or 'not listening'}")
+    if _launchd_gateway_loaded():
+        uid = os.getuid()
+        label = f"gui/{uid}/com.localai.controlcenter.gateway"
+        print("restarting launchd gateway job…")
+        kicked = subprocess.run(["launchctl", "kickstart", "-k", label], capture_output=True)
+        if kicked.returncode != 0:
+            print("kickstart failed; killing 8080 listener only", file=sys.stderr)
+            if old_gateway:
+                subprocess.run(["kill", str(old_gateway)], check=False)
+    else:
+        if old_gateway:
+            subprocess.run(["kill", str(old_gateway)], check=False)
+        freed = time.time() + 8
+        while time.time() < freed and _listen_pid(8080) == old_gateway:
+            time.sleep(0.15)
+        if _listen_pid(8080) is None:
+            print("starting detached uvicorn on 8080…")
+            _start_gateway_process()
+    new_gateway = _wait_listen(8080, 20)
+    if new_gateway is None:
+        print("error: 8080 did not come back", file=sys.stderr)
+        return 1
+    runtime_after = _listen_pid(18080)
+    if runtime_after != runtime_before:
+        print(
+            f"error: 18080 pid changed {runtime_before} → {runtime_after} "
+            "(Stop 27B was not requested)",
+            file=sys.stderr,
+        )
+        return 3
+    health = {}
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        health = _gateway_health()
+        if health.get("gateway") == "ok":
+            break
+        time.sleep(0.25)
+    runtime = health.get("runtime") if isinstance(health.get("runtime"), dict) else {}
+    loaded = bool(runtime.get("model_loaded"))
+    print(f"gateway 8080  : pid {new_gateway} · health={health.get('gateway')}")
+    print(f"runtime 18080 : pid {runtime_after} · model_loaded={loaded}")
+    if health.get("gateway") != "ok" or not loaded:
+        print("error: gateway came back but runtime is not loaded", file=sys.stderr)
+        return 4
+    return 0
+
+
 def cmd_status() -> int:
     if not _backend_up():
         print("control backend : not running (http://127.0.0.1:8787)")
@@ -138,11 +254,12 @@ def cmd_app() -> int:
 def main() -> int:
     cmds = {
         "start": cmd_start, "stop": cmd_stop, "restart": cmd_restart,
+        "restart-gateway": cmd_restart_gateway,
         "status": cmd_status, "benchmark": cmd_benchmark,
         "logs": cmd_logs, "open": cmd_open, "app": cmd_app,
     }
     if len(sys.argv) < 2 or sys.argv[1] not in cmds:
-        print("usage: local-ai {start|stop|restart|status|benchmark|logs|open|app}")
+        print("usage: local-ai {start|stop|restart|restart-gateway|status|benchmark|logs|open|app}")
         return 2
     try:
         return cmds[sys.argv[1]]()

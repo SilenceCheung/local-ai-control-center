@@ -37,7 +37,7 @@ interface DFlashState {
 
 export default function DFlash() {
   const { t } = useI18n();
-  const { data: df, refresh } = usePoll<DFlashState>(() => api.get("/dflash"), 8000);
+  const { data: df, refresh, loading, error: loadError } = usePoll<DFlashState>(() => api.get("/dflash"), 8000);
   const { data: models } = usePoll<ModelInfo[]>(() => api.get("/models"), 60000);
   const { latest } = useMetricsStream(60);
   const [busy, setBusy] = useState(false);
@@ -115,15 +115,24 @@ export default function DFlash() {
           <div className="row between">
             <div className="row" style={{ gap: 10 }}>
               <span style={{ fontWeight: 600 }}>DFlash</span>
-              <Badge kind={df?.recipe_id === "official_dflash2" ? "accent" : "idle"}>
-                {df?.recipe_id === "official_dflash2" ? t("dflash.recipe.official") : t("dflash.recipe.heretic")}
-              </Badge>
-              <Badge kind="idle">
-                {df?.generation === "dflash2" ? t("dflash.gen.dflash2") : t("dflash.gen.dflash1")}
-              </Badge>
+              {df?.recipe_id ? (
+                <Badge kind={df.recipe_id === "official_dflash2" ? "accent" : "idle"}>
+                  {df.recipe_id === "official_dflash2" ? t("dflash.recipe.official") : t("dflash.recipe.heretic")}
+                </Badge>
+              ) : (
+                <Badge kind="idle">
+                  {loading ? t("dflash.loading") : (loadError || !df ? t("dflash.load_failed") : t("common.emdash"))}
+                </Badge>
+              )}
+              {df?.generation ? (
+                <Badge kind="idle">
+                  {df.generation === "dflash2" ? t("dflash.gen.dflash2") : t("dflash.gen.dflash1")}
+                </Badge>
+              ) : null}
               {df?.active ? <Badge kind="ok">{t("dflash.enabled_active")}</Badge>
                 : df?.mode === "fast" ? <Badge kind="warn">{t("dflash.enabled_stopped")}</Badge>
-                : <Badge kind="idle">{t("dflash.disabled")}</Badge>}
+                : df ? <Badge kind="idle">{t("dflash.disabled")}</Badge>
+                : null}
             </div>
             <Toggle
               label={t("dflash.toggle")}

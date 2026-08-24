@@ -55,10 +55,29 @@ def messages_to_chat(body: dict[str, Any]) -> dict[str, Any]:
     return sanitize_chat_body(chat)
 
 
+def anthropic_stop_reason(
+    finish: str | None,
+    *,
+    has_tools: bool = False,
+    budget_clipped: bool = False,
+) -> str:
+    """Map engine finish to Anthropic stop_reason.
+
+    Claude Code treats ``max_tokens`` as “hit MY 32k/64k cap” and aborts.
+    When the gateway clipped the request, ``length`` means our cap, not theirs.
+    """
+    if finish == "tool_calls" or has_tools:
+        return "tool_use"
+    if finish == "length":
+        return "end_turn" if budget_clipped else "max_tokens"
+    return "end_turn"
+
+
 def chat_to_messages(
     body: dict[str, Any],
     *,
     public_model: str | None = None,
+    budget_clipped: bool = False,
 ) -> dict[str, Any]:
     choice = (body.get("choices") or [{}])[0] if isinstance(body.get("choices"), list) else {}
     if not isinstance(choice, dict):
@@ -87,12 +106,11 @@ def chat_to_messages(
             "input": inp,
         })
     finish = choice.get("finish_reason")
-    if finish == "length":
-        stop = "max_tokens"
-    elif finish == "tool_calls" or any(b.get("type") == "tool_use" for b in blocks):
-        stop = "tool_use"
-    else:
-        stop = "end_turn"
+    stop = anthropic_stop_reason(
+        str(finish) if finish else None,
+        has_tools=any(b.get("type") == "tool_use" for b in blocks),
+        budget_clipped=budget_clipped,
+    )
     usage = body.get("usage") if isinstance(body.get("usage"), dict) else {}
     return {
         "id": f"msg_{uuid.uuid4().hex}",
@@ -110,8 +128,15 @@ def chat_to_messages(
 
 
 class AnthropicStreamMapper:
-    def __init__(self, *, model: str | None, input_tokens: int = 0) -> None:
+    def __init__(
+        self,
+        *,
+        model: str | None,
+        input_tokens: int = 0,
+        budget_clipped: bool = False,
+    ) -> None:
         self.model = model
+        self.budget_clipped = budget_clipped
         self.msg_id = f"msg_{uuid.uuid4().hex}"
         self.started = False
         self.text_open = False
@@ -264,12 +289,11 @@ class AnthropicStreamMapper:
                     "type": "content_block_stop",
                     "index": slot["index"],
                 }))
-        if self.finish_reason == "length":
-            stop = "max_tokens"
-        elif self.tools or self.finish_reason == "tool_calls":
-            stop = "tool_use"
-        else:
-            stop = "end_turn"
+        stop = anthropic_stop_reason(
+            self.finish_reason,
+            has_tools=bool(self.tools) or self.finish_reason == "tool_calls",
+            budget_clipped=self.budget_clipped,
+        )
         events.append(sse_bytes("message_delta", {
             "type": "message_delta",
             "delta": {"stop_reason": stop, "stop_sequence": None},

@@ -42,6 +42,8 @@ from backend.compat.responses import (
     responses_to_chat,
 )
 from backend.compat.sanitize import sanitize_chat_body
+from backend.core.config import agent_output_budget
+from backend.job_stability import job_kind, looks_like_create_file
 from backend.compat.stream import (
     HEARTBEAT_S,
     KEEPALIVE,
@@ -59,11 +61,29 @@ _client = httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=5.0))
 _chat_lock = asyncio.Lock()
 _log = logging.getLogger("localai.gateway")
 MAX_QUEUE = max(0, int(os.environ.get("LOCALAI_GATEWAY_MAX_QUEUE", "2")))
-QUEUE_TIMEOUT_S = max(1.0, float(os.environ.get("LOCALAI_GATEWAY_QUEUE_TIMEOUT_S", "60")))
 PRODUCTION_MAX_TOKENS = max(128, int(os.environ.get("LOCALAI_PRODUCTION_MAX_TOKENS", "4096")))
-DEEP_MAX_TOKENS = max(PRODUCTION_MAX_TOKENS, int(os.environ.get("LOCALAI_DEEP_MAX_TOKENS", "16384")))
+ARTIFACT_MAX_TOKENS = max(
+    PRODUCTION_MAX_TOKENS,
+    int(os.environ.get("LOCALAI_ARTIFACT_MAX_TOKENS", "8192")),
+)
+DEEP_MAX_TOKENS = max(ARTIFACT_MAX_TOKENS, int(os.environ.get("LOCALAI_DEEP_MAX_TOKENS", "16384")))
 PRODUCTION_DEADLINE_S = max(30.0, float(os.environ.get("LOCALAI_PRODUCTION_DEADLINE_S", "300")))
-DEEP_DEADLINE_S = max(PRODUCTION_DEADLINE_S, float(os.environ.get("LOCALAI_DEEP_DEADLINE_S", "900")))
+ARTIFACT_DEADLINE_S = max(
+    PRODUCTION_DEADLINE_S,
+    float(os.environ.get("LOCALAI_ARTIFACT_DEADLINE_S", "450")),
+)
+DEEP_DEADLINE_S = max(ARTIFACT_DEADLINE_S, float(os.environ.get("LOCALAI_DEEP_DEADLINE_S", "900")))
+ARTIFACT_PROMOTE_MIN_TOKENS = max(
+    PRODUCTION_MAX_TOKENS,
+    int(os.environ.get("LOCALAI_ARTIFACT_PROMOTE_MIN_TOKENS", "8192")),
+)
+BUDGET_NOTICE_MARK = "Local runtime job rules for this turn"
+# Default matches the production slot deadline so a serial tool-loop turn is
+# not rejected as "queue full" while the previous legal occupant is still
+# generating. Override with LOCALAI_GATEWAY_QUEUE_TIMEOUT_S.
+QUEUE_TIMEOUT_S = max(1.0, float(os.environ.get(
+    "LOCALAI_GATEWAY_QUEUE_TIMEOUT_S", str(int(PRODUCTION_DEADLINE_S)),
+)))
 RECENT_REQUESTS_MAX = 64
 STREAM_COMPLETION_PROBE_S = max(
     0.25, float(os.environ.get("LOCALAI_STREAM_COMPLETION_PROBE_S", "1.0"))
@@ -80,9 +100,16 @@ _TERMINAL_FINISH_RE = re.compile(
 
 
 class AdmissionRejected(RuntimeError):
-    def __init__(self, message: str, *, retry_after: int = 15) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        retry_after: int = 15,
+        code: str = "local_queue_full",
+    ) -> None:
         super().__init__(message)
         self.retry_after = retry_after
+        self.code = code
 
 
 class RequestCancelled(RuntimeError):
@@ -125,8 +152,11 @@ class _EngineLease:
         if _chat_lock.locked():
             if int(queue["waiting"]) >= MAX_QUEUE:
                 queue["rejected_total"] += 1
+                queue["last_reject_code"] = "local_queue_full"
                 raise AdmissionRejected(
-                    f"The local inference queue is full ({MAX_QUEUE} waiting requests)."
+                    f"The local inference queue is full ({MAX_QUEUE} waiting requests). "
+                    "This is concurrency protection; a previous request is still generating.",
+                    code="local_queue_full",
                 )
             queue["waiting"] += 1
             queue["queued_total"] += 1
@@ -134,19 +164,26 @@ class _EngineLease:
             _flush_stats()
         t0 = time.perf_counter()
         try:
-            deadline = time.monotonic() + QUEUE_TIMEOUT_S
+            deadline = time.monotonic() + _queue_wait_budget_s()
             while True:
                 if self.trace is not None and self.trace.get("cancel_requested"):
                     raise RequestCancelled("request cancelled while queued")
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
+                    waited = time.perf_counter() - t0
                     queue["timeouts_total"] += 1
+                    queue["last_reject_code"] = "local_queue_timeout"
                     raise AdmissionRejected(
-                        f"The request waited more than {QUEUE_TIMEOUT_S:.0f}s for the local model.",
+                        f"The request waited more than {waited:.0f}s for the local model. "
+                        "A previous request is still generating, not a missing model.",
                         retry_after=15,
+                        code="local_queue_timeout",
                     )
                 try:
                     await asyncio.wait_for(_chat_lock.acquire(), timeout=min(0.25, remaining))
+                    if self.trace is not None and self.trace.get("cancel_requested"):
+                        _chat_lock.release()
+                        raise RequestCancelled("request cancelled while queued")
                     break
                 except asyncio.TimeoutError:
                     continue
@@ -224,13 +261,41 @@ stats: dict[str, Any] = {
         "duplicates_total": 0,
         "cancelled_total": 0,
         "budget_limited_total": 0,
+        "budget_exhausted_total": 0,
         "last_queue_wait_ms": 0.0,
         "max_queue_wait_ms": 0.0,
+        "queue_timeout_s": QUEUE_TIMEOUT_S,
+        "last_reject_code": None,
+        "hard_cancel": False,
+        "metal_interrupt": "absent",
     },
     "recent_requests": [],
 }
 _inflight: dict[str, dict[str, Any]] = {}
 _upstream_start_tasks: dict[str, asyncio.Task[httpx.Response]] = {}
+
+
+def _queue_wait_budget_s() -> float:
+    """How long a waiter may sit before local_queue_timeout.
+
+    Floor is QUEUE_TIMEOUT_S (defaults to the production deadline). If the
+    current slot occupant still has a later legal deadline, inherit that so a
+    serial Agent turn is not rejected while the previous request is allowed
+    to finish.
+    """
+    wait_s = QUEUE_TIMEOUT_S
+    now = time.time()
+    for row in list(_inflight.values()):
+        if row.get("status") != "running":
+            continue
+        deadline_at = row.get("deadline_at")
+        try:
+            remaining = float(deadline_at) - now
+        except (TypeError, ValueError):
+            continue
+        if remaining > 0:
+            wait_s = max(wait_s, remaining + 1.0)
+    return max(1.0, wait_s)
 
 
 def _restore_persisted_observability() -> None:
@@ -256,7 +321,7 @@ def _restore_persisted_observability() -> None:
     old_scheduler = old.get("scheduler") if isinstance(old.get("scheduler"), dict) else {}
     for key in (
         "queued_total", "rejected_total", "timeouts_total", "duplicates_total",
-        "cancelled_total", "budget_limited_total",
+        "cancelled_total", "budget_limited_total", "budget_exhausted_total",
     ):
         try:
             stats["scheduler"][key] = max(0, int(old_scheduler.get(key) or 0))
@@ -344,29 +409,150 @@ def _new_trace(
     return trace
 
 
+def _message_text(message: dict[str, Any]) -> str:
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    parts: list[str] = []
+    for item in content:
+        if isinstance(item, str):
+            parts.append(item)
+        elif isinstance(item, dict):
+            text = item.get("text") or item.get("content")
+            if isinstance(text, str):
+                parts.append(text)
+    return "\n".join(parts)
+
+
+def _user_text(chat: dict[str, Any]) -> str:
+    messages = chat.get("messages") if isinstance(chat.get("messages"), list) else []
+    chunks = [
+        _message_text(row)
+        for row in messages
+        if isinstance(row, dict) and row.get("role") == "user"
+    ]
+    return "\n".join(chunk for chunk in chunks if chunk)
+
+
+def _looks_like_artifact(chat: dict[str, Any]) -> bool:
+    return looks_like_create_file(_user_text(chat))
+
+
+def _should_promote_artifact(chat: dict[str, Any], requested_n: int) -> bool:
+    """Promote large create-file turns. HTML is one instance, not the class.
+
+    High tool_count alone is not enough — every Claude Code turn ships ~40 tools.
+    Ordinary edit-in-repo stays on the production cap.
+    """
+    _production, _artifact, _deep, promote_min = _token_caps()
+    if requested_n < promote_min:
+        return False
+    return _looks_like_artifact(chat)
+
+
+def _budget_notice(requested_n: int, effective: int) -> str:
+    return (
+        f"{BUDGET_NOTICE_MARK}: output budget is {effective} tokens "
+        f"(client asked {requested_n}; the gateway clipped it). "
+        "Create or edit files with Write/Edit tools. Do not dump a full artifact only in chat. "
+        "An empty-directory glob like *.html or *.py with zsh nomatch means no file exists yet — "
+        "that is not a failure; write the file next. "
+        "If you cannot finish, land one complete minimal file this turn and continue next turn."
+    )
+
+
+def _inject_budget_notice(chat: dict[str, Any], requested_n: int, effective: int) -> bool:
+    notice = _budget_notice(requested_n, effective)
+    messages = chat.get("messages")
+    if not isinstance(messages, list):
+        chat["messages"] = [{"role": "system", "content": notice}]
+        return True
+    for row in messages:
+        if not isinstance(row, dict) or row.get("role") != "system":
+            continue
+        content = row.get("content")
+        if isinstance(content, str):
+            if BUDGET_NOTICE_MARK in content:
+                return False
+            row["content"] = notice + "\n\n" + content
+            return True
+        if isinstance(content, list):
+            blob = _message_text(row)
+            if BUDGET_NOTICE_MARK in blob:
+                return False
+            content.insert(0, {"type": "text", "text": notice})
+            return True
+    messages.insert(0, {"role": "system", "content": notice})
+    return True
+
+
+def _token_caps() -> tuple[int, int, int, int]:
+    """production, artifact, deep, promote_min — artifact follows Settings knob."""
+    budget = agent_output_budget()
+    production = max(128, int(os.environ.get("LOCALAI_PRODUCTION_MAX_TOKENS", "4096")))
+    production = min(production, budget)
+    artifact = max(production, budget)
+    deep = max(artifact, int(os.environ.get("LOCALAI_DEEP_MAX_TOKENS", "16384")))
+    promote_min = max(
+        production,
+        int(os.environ.get("LOCALAI_ARTIFACT_PROMOTE_MIN_TOKENS", "8192")),
+    )
+    return production, artifact, deep, promote_min
+
+
+def _profile_caps(profile: str) -> tuple[int, float]:
+    production, artifact, deep, _promote = _token_caps()
+    if profile == "deep":
+        return deep, DEEP_DEADLINE_S
+    if profile == "artifact":
+        return artifact, ARTIFACT_DEADLINE_S
+    return production, PRODUCTION_DEADLINE_S
+
+
 def _apply_request_policy(request: Request, chat: dict[str, Any], trace: dict[str, Any]) -> None:
     """Bound agent turns so one retry cannot monopolize the single MLX slot."""
-    requested_profile = request.headers.get("x-localai-profile", "production").strip().lower()
-    profile = "deep" if requested_profile == "deep" else "production"
-    cap = DEEP_MAX_TOKENS if profile == "deep" else PRODUCTION_MAX_TOKENS
-    deadline_s = DEEP_DEADLINE_S if profile == "deep" else PRODUCTION_DEADLINE_S
+    raw_profile = request.headers.get("x-localai-profile")
+    requested_profile = raw_profile.strip().lower() if isinstance(raw_profile, str) and raw_profile.strip() else None
+    promote_reason: str | None = None
+    if requested_profile == "deep":
+        profile = "deep"
+    elif requested_profile == "artifact":
+        profile = "artifact"
+    elif requested_profile == "production":
+        profile = "production"
+    else:
+        profile = "production"
+        requested = chat.get("max_tokens")
+        production, _artifact, _deep, _promote = _token_caps()
+        requested_n = requested if isinstance(requested, int) and requested > 0 else production
+        if _should_promote_artifact(chat, requested_n):
+            profile = "artifact"
+            promote_reason = "requested_budget"
+    cap, deadline_s = _profile_caps(profile)
     requested = chat.get("max_tokens")
     requested_n = requested if isinstance(requested, int) and requested > 0 else cap
     effective = min(requested_n, cap)
     chat["max_tokens"] = effective
-    if effective < requested_n:
+    clipped = effective < requested_n
+    if clipped:
         stats["scheduler"]["budget_limited_total"] += 1
+        _inject_budget_notice(chat, requested_n, effective)
     # Tool loops need fast, visible actions. Deep reasoning remains an explicit
     # opt-in profile for tool-free analysis instead of a global agent default.
-    if profile == "production" and chat.get("tools"):
+    if profile != "deep" and chat.get("tools"):
         kwargs = chat.get("chat_template_kwargs")
         safe_kwargs = dict(kwargs) if isinstance(kwargs, dict) else {}
         safe_kwargs["enable_thinking"] = False
         chat["chat_template_kwargs"] = safe_kwargs
     trace.update({
         "profile": profile,
+        "job_kind": job_kind(_user_text(chat)),
         "requested_max_tokens": requested,
         "effective_max_tokens": effective,
+        "budget_clipped": clipped,
+        "promote_reason": promote_reason,
         "deadline_s": deadline_s,
         "deadline_at": time.time() + deadline_s,
         "thinking_enabled": (
@@ -382,6 +568,33 @@ def _apply_request_policy(request: Request, chat: dict[str, Any], trace: dict[st
     })
 
 
+def _choice_finish_reason(payload: dict[str, Any] | None) -> str | None:
+    if not isinstance(payload, dict):
+        return None
+    choices = payload.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return None
+    first = choices[0]
+    if not isinstance(first, dict):
+        return None
+    finish = first.get("finish_reason")
+    return str(finish) if finish else None
+
+
+def _finish_class(trace: dict[str, Any], status: str, error_type: str | None) -> str:
+    if status == "cancelled" or error_type == "cancelled":
+        return "cancelled"
+    if status == "rejected" or error_type in {
+        "duplicate_inflight", "local_queue_full", "local_queue_timeout",
+    }:
+        return "rejected"
+    if str(trace.get("finish_reason") or "") == "length":
+        return "budget_exhausted"
+    if status == "error":
+        return "error"
+    return "completed"
+
+
 async def _duplicate_response(trace: dict[str, Any]) -> JSONResponse | None:
     duplicate = next((
         row for request_id, row in _inflight.items()
@@ -392,6 +605,7 @@ async def _duplicate_response(trace: dict[str, Any]) -> JSONResponse | None:
     if duplicate is None:
         return None
     stats["scheduler"]["duplicates_total"] += 1
+    stats["scheduler"]["last_reject_code"] = "duplicate_inflight"
     trace["duplicate_of"] = duplicate.get("request_id")
     await _finish_trace(trace, status="rejected", error_type="duplicate_inflight")
     return JSONResponse(
@@ -445,13 +659,23 @@ async def _finish_trace(
 ) -> None:
     if trace is None:
         return
+    prior_finish = trace.get("finish_reason")
     if trace.get("engine_started_at"):
-        trace.update(await _engine_last_request())
+        metrics = await _engine_last_request()
+        if prior_finish and not metrics.get("finish_reason"):
+            metrics["finish_reason"] = prior_finish
+        trace.update(metrics)
     trace["status"] = status
     trace["completed_at"] = time.time()
     trace["total_ms"] = round((trace["completed_at"] - trace["submitted_at"]) * 1000, 2)
     if error_type:
         trace["error_type"] = error_type
+    finish_class = _finish_class(trace, status, error_type)
+    trace["finish_class"] = finish_class
+    if finish_class == "budget_exhausted":
+        stats["scheduler"]["budget_exhausted_total"] = int(
+            stats["scheduler"].get("budget_exhausted_total") or 0
+        ) + 1
     recent = deque(stats.get("recent_requests") or [], maxlen=RECENT_REQUESTS_MAX)
     recent.append(trace)
     stats["recent_requests"] = list(recent)
@@ -460,18 +684,46 @@ async def _finish_trace(
 
 
 def _queue_error(exc: AdmissionRejected, trace: dict[str, Any] | None = None) -> JSONResponse:
+    code = getattr(exc, "code", None) or "local_queue_full"
+    reason = "wait_timeout" if code == "local_queue_timeout" else "concurrency_limit"
     if trace is not None:
         trace["status"] = "rejected"
-        trace["error_type"] = "queue_full"
+        trace["error_type"] = code
+        trace["queue_reason"] = reason
+    stats["scheduler"]["last_reject_code"] = code
+    dialect = str((trace or {}).get("dialect") or "")
+    message = str(exc)
+    if dialect.startswith("anthropic"):
+        # Claude Code maps many 4xx bodies to "model does not exist".
+        # Keep Anthropic's error envelope and say this is a queue limit.
+        content: dict[str, Any] = {
+            "type": "error",
+            "error": {
+                "type": "rate_limit_error",
+                "message": (
+                    message
+                    + " This is a local queue limit, not a missing model."
+                ),
+                "code": code,
+                "reason": reason,
+                "retry_after": exc.retry_after,
+            },
+        }
+    else:
+        content = {"error": {
+            "message": message,
+            "type": "rate_limit_error",
+            "code": code,
+            "reason": reason,
+            "retry_after": exc.retry_after,
+        }}
     return JSONResponse(
         status_code=429,
-        headers={"Retry-After": str(exc.retry_after)},
-        content={"error": {
-            "message": str(exc),
-            "type": "rate_limit_error",
-            "code": "local_queue_full",
-            "retry_after": exc.retry_after,
-        }},
+        headers={
+            "Retry-After": str(exc.retry_after),
+            "X-LocalAI-Queue-Reason": code,
+        },
+        content=content,
     )
 
 
@@ -498,6 +750,14 @@ def _trace_headers(trace: dict[str, Any] | None) -> dict[str, str]:
         headers["X-LocalAI-Profile"] = str(trace["profile"])
     if trace.get("effective_max_tokens"):
         headers["X-LocalAI-Max-Tokens"] = str(trace["effective_max_tokens"])
+    if trace.get("requested_max_tokens") is not None:
+        headers["X-LocalAI-Requested-Max-Tokens"] = str(trace["requested_max_tokens"])
+    if trace.get("budget_clipped"):
+        headers["X-LocalAI-Budget-Clipped"] = "true"
+    if trace.get("promote_reason"):
+        headers["X-LocalAI-Promote-Reason"] = str(trace["promote_reason"])
+    if trace.get("finish_class"):
+        headers["X-LocalAI-Finish-Class"] = str(trace["finish_class"])
     return headers
 
 
@@ -606,6 +866,13 @@ async def health() -> dict[str, Any]:
 
 @app.get("/gateway/stats")
 async def gateway_stats() -> dict[str, Any]:
+    """Live scheduler snapshot for App / Web / soak.
+
+    ``scheduler.last_reject_code`` is the most recent admission rejection in
+    this gateway process: ``local_queue_full``, ``local_queue_timeout``, or
+    ``duplicate_inflight``. ``None`` means no reject since start. 429
+    responses also send the same value as ``X-LocalAI-Queue-Reason``.
+    """
     now = time.time()
     live_metrics = await _engine_last_request() if _inflight else {}
     inflight = []
@@ -617,6 +884,16 @@ async def gateway_stats() -> dict[str, Any]:
         if row.get("deadline_at"):
             row["deadline_remaining_s"] = round(max(0.0, float(row["deadline_at"]) - now), 2)
         inflight.append(row)
+    engine_busy = live_metrics.get("metrics_source") == "current"
+    sched = stats.get("scheduler")
+    if isinstance(sched, dict):
+        sched["hard_cancel"] = False
+        sched["metal_interrupt"] = "absent"
+        sched["engine_generation_active"] = engine_busy
+        production, artifact, deep, _promote = _token_caps()
+        sched["agent_output_budget"] = artifact
+        sched["production_max_tokens"] = production
+        sched["deep_max_tokens"] = deep
     return {**stats, "inflight_requests": inflight}
 
 
@@ -637,7 +914,17 @@ async def cancel_gateway_request(request_id: str) -> Response:
     if task is not None and not task.done():
         task.cancel()
     _flush_stats()
-    return JSONResponse({"ok": True, "request_id": request_id, "status": trace.get("status")})
+    return JSONResponse({
+        "ok": True,
+        "request_id": request_id,
+        "status": trace.get("status"),
+        "hard_cancel": False,
+        "metal_interrupt": "absent",
+        "message": (
+            "Gateway turn cancelled. dflash-mlx 0.1.10 has no public Metal "
+            "interrupt; a cold prefill may keep the GPU busy until that prefix finishes."
+        ),
+    })
 
 
 @app.get("/v1/models")
@@ -930,6 +1217,7 @@ async def _stream_mapped(
         AnthropicStreamMapper(
             model=public_model,
             input_tokens=int((trace or {}).get("estimated_input_tokens") or 0),
+            budget_clipped=bool((trace or {}).get("budget_clipped")),
         )
         if dialect == "anthropic" else None
     )
@@ -1144,7 +1432,7 @@ async def _handle_chat(request: Request) -> Response:
         _end_request(error=True)
         return _cancelled_response(trace)
     except AdmissionRejected as e:
-        await _finish_trace(trace, status="rejected", error_type="queue_full")
+        await _finish_trace(trace, status="rejected", error_type=e.code)
         _end_request(error=True)
         return _queue_error(e, trace)
     except httpx.HTTPError as e:
@@ -1169,6 +1457,9 @@ async def _handle_chat(request: Request) -> Response:
             payload = upstream.json()
             usage = payload.get("usage") or {}
             stats["tokens_generated"] += int(usage.get("completion_tokens") or 0)
+            finish = _choice_finish_reason(payload)
+            if finish:
+                trace["finish_reason"] = finish
         except ValueError:
             payload = None
         await _finish_trace(
@@ -1219,7 +1510,7 @@ async def _handle_responses(request: Request) -> Response:
         _end_request(error=True)
         return _cancelled_response(trace)
     except AdmissionRejected as e:
-        await _finish_trace(trace, status="rejected", error_type="queue_full")
+        await _finish_trace(trace, status="rejected", error_type=e.code)
         _end_request(error=True)
         return _queue_error(e, trace)
     except httpx.HTTPError as e:
@@ -1252,6 +1543,9 @@ async def _handle_responses(request: Request) -> Response:
         payload = upstream.json()
         usage = payload.get("usage") or {}
         stats["tokens_generated"] += int(usage.get("completion_tokens") or 0)
+        finish = _choice_finish_reason(payload)
+        if finish:
+            trace["finish_reason"] = finish
         resp = chat_to_responses(payload, public_model=public)
         remember_turn(resp, chat, payload)
         await _finish_trace(trace, status="completed")
@@ -1298,7 +1592,7 @@ async def _handle_messages(request: Request) -> Response:
         _end_request(error=True)
         return _cancelled_response(trace)
     except AdmissionRejected as e:
-        await _finish_trace(trace, status="rejected", error_type="queue_full")
+        await _finish_trace(trace, status="rejected", error_type=e.code)
         _end_request(error=True)
         return _queue_error(e, trace)
     except httpx.HTTPError as e:
@@ -1333,10 +1627,17 @@ async def _handle_messages(request: Request) -> Response:
         payload = upstream.json()
         usage = payload.get("usage") or {}
         stats["tokens_generated"] += int(usage.get("completion_tokens") or 0)
+        finish = _choice_finish_reason(payload)
+        if finish:
+            trace["finish_reason"] = finish
         await _finish_trace(trace, status="completed")
         _end_request()
         return JSONResponse(
-            content=chat_to_messages(payload, public_model=public), headers=_trace_headers(trace)
+            content=chat_to_messages(
+                payload,
+                public_model=public,
+                budget_clipped=bool(trace.get("budget_clipped")),
+            ), headers=_trace_headers(trace)
         )
     except ValueError:
         await _finish_trace(trace, status="error", error_type="invalid_upstream_json")
@@ -1390,7 +1691,7 @@ async def completions(request: Request) -> Response:
         finally:
             lease.release()
     except AdmissionRejected as e:
-        await _finish_trace(trace, status="rejected", error_type="queue_full")
+        await _finish_trace(trace, status="rejected", error_type=e.code)
         _end_request(error=True)
         return _queue_error(e, trace)
     except httpx.HTTPError as e:

@@ -13,7 +13,11 @@ struct StatusPopover: View {
                 firstRun
             } else {
                 if let err = store.lastError {
-                    ErrorBanner(title: L10n.t("popover.generic_error"), detail: err)
+                    ErrorBanner(
+                        title: L10n.t("popover.generic_error"),
+                        detail: err,
+                        retry: store.retryRuntimeStatus
+                    )
                 }
                 if let notice = store.statusNotice {
                     AdvisoryBanner(advisory: notice)
@@ -74,9 +78,11 @@ struct StatusPopover: View {
                     .accessibilityLabel(L10n.t("status.working"))
             }
             if let err = store.lastError {
-                ErrorBanner(title: L10n.t("popover.control_error"), detail: err) {
-                    store.startControlPlane()
-                }
+                ErrorBanner(
+                    title: L10n.t("popover.control_error"),
+                    detail: err,
+                    retry: store.startControlPlane
+                )
             }
         }
     }

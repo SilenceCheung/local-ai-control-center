@@ -6,7 +6,7 @@ import UniformTypeIdentifiers
 final class AppStore: ObservableObject {
     static let shared = AppStore()
 
-    let client = APIClient()
+    let client: APIClient
 
     @Published var backendReachable = false
     @Published var runtime = RuntimeStatus.empty
@@ -16,6 +16,7 @@ final class AppStore: ObservableObject {
     @Published var samples: [MetricSample] = []
     @Published var memoryAdvisory: Advisory?
     @Published var lastError: String?
+    @Published private(set) var pageError: String?
     @Published var statusNotice: Advisory?
     @Published var busyAction: String?
     @Published var popoverVisible = false
@@ -23,6 +24,8 @@ final class AppStore: ObservableObject {
 
     @Published var models: [ModelInfo] = []
     @Published var dflash: DFlashState?
+    @Published var dflashLoadState: ResourceLoadState = .idle
+    @Published var recipesLoadState: ResourceLoadState = .idle
     @Published var gateway: GatewayStatsEnvelope?
     @Published var agents: [AgentInfo] = []
     @Published var events: [EventRow] = []
@@ -31,6 +34,7 @@ final class AppStore: ObservableObject {
     @Published var benchHistory: [BenchRun] = []
     @Published var benchPrompts: [String: BenchPrompt] = [:]
     @Published var consolePage: ConsolePage = .overview
+    @Published var selectedAgentId: String?
     @Published var benchPromptKey = "coding_long"
     @Published var agentTest: ConnectionTest?
     @Published var agentTesting = false
@@ -91,10 +95,53 @@ final class AppStore: ObservableObject {
     private var lastFallbackCount: Int = 0
     private var lastMemoryLevel: String?
     private var lastRuntimeStatus: RuntimeLife = .stopped
+    private var pageErrorSource: String?
+
+    init(client: APIClient = APIClient()) {
+        self.client = client
+    }
 
     var isActing: Bool { busyAction != nil }
+
+    var resolvedRecipeId: String? {
+        if let id = dflash?.recipeId, !id.isEmpty { return id }
+        if let id = recipes?.active, !id.isEmpty { return id }
+        if let id = config?.recipes?.active, !id.isEmpty { return id }
+        return nil
+    }
+
+    var dflashSnapshotReady: Bool { dflash != nil }
+
+    var lastQueueRejectCode: String? {
+        gateway?.stats?.scheduler?.lastRejectCode
+    }
+
+    var productionBlockers: [String] {
+        var rows: [String] = []
+        if !backendReachable { rows.append(L10n.t("overview.block.control")) }
+        if !running { rows.append(L10n.t("overview.block.runtime")) }
+        if runtime.httpHealthy != true { rows.append(L10n.t("overview.block.engine")) }
+        if let code = lastQueueRejectCode, !code.isEmpty {
+            rows.append(queueRejectLabel(code))
+        }
+        return rows
+    }
+
+    var productionReady: Bool {
+        backendReachable && running && runtime.httpHealthy == true
+    }
+
+    func queueRejectLabel(_ code: String) -> String {
+        switch code {
+        case "local_queue_full": return L10n.t("api.reject.full")
+        case "local_queue_timeout": return L10n.t("api.reject.timeout")
+        case "duplicate_inflight": return L10n.t("api.reject.duplicate")
+        default: return code
+        }
+    }
     var running: Bool { runtime.status == .running }
     var starting: Bool { runtime.status == .starting || busyAction != nil }
+    var canRetryPageError: Bool { !(pageErrorSource?.hasPrefix("action:") ?? false) }
 
     var dashboardURL: URL {
         let port = health?.ports.dashboard ?? 8787
@@ -109,7 +156,7 @@ final class AppStore: ObservableObject {
     }
 
     var apiKey: String { config?.api.apiKey ?? "local" }
-    var alias: String { config?.api.alias ?? "Qwen3.8-27B-Heretic-8bit" }
+    var alias: String { config?.api.alias ?? "" }
     var aliasAuto: Bool { config?.api.aliasAuto ?? true }
     var downloadItems: [DownloadItem] { pullJob?.items ?? [] }
     var downloadBadgeCount: Int {
@@ -139,11 +186,10 @@ final class AppStore: ObservableObject {
         do {
             let h: HealthResponse = try await client.get("/api/health")
             let rt: RuntimeStatus = try await client.get("/api/runtime/status")
-            let wasDown = !backendReachable
             backendReachable = true
             health = h
             runtime = rt
-            if wasDown { lastError = nil }
+            lastError = nil
             notifyTransitions(previous: lastRuntimeStatus, next: rt)
             lastRuntimeStatus = rt.status
 
@@ -166,10 +212,9 @@ final class AppStore: ObservableObject {
                 lastMemoryLevel = nil
             }
         } catch {
-            backendReachable = false
-            if lastError == nil {
-                lastError = (error as? APIError)?.message ?? error.localizedDescription
-            }
+            let apiError = error as? APIError
+            backendReachable = !(apiError?.isReachabilityFailure ?? (error is URLError))
+            lastError = apiError?.message ?? error.localizedDescription
         }
     }
 
@@ -200,11 +245,12 @@ final class AppStore: ObservableObject {
     func refreshConfig() async {
         do {
             config = try await client.get("/api/settings")
+            clearPageError(source: "settings")
             adoptAliasDraftFromConfig()
             if let lang = config?.ui?.language, L10n.supported.contains(lang), lang != appLanguage {
                 applyLanguagePreference(lang, persistRemote: false)
             }
-        } catch { lastError = error.localizedDescription }
+        } catch { recordPageError(error, source: "settings") }
     }
 
     func loadOverviewExtras() async {
@@ -230,8 +276,10 @@ final class AppStore: ObservableObject {
     }
 
     func loadModels() async {
-        do { models = try await client.get("/api/models") }
-        catch { lastError = error.localizedDescription }
+        do {
+            models = try await client.get("/api/models")
+            clearPageError(source: "models")
+        } catch { recordPageError(error, source: "models") }
         await loadLibrary()
     }
 
@@ -258,8 +306,9 @@ final class AppStore: ObservableObject {
         do {
             let r: HubSearch = try await client.get(path)
             hubHits = r.results
+            clearPageError(source: "model-search")
         } catch {
-            lastError = error.localizedDescription
+            recordPageError(error, source: "model-search")
             hubHits = []
         }
     }
@@ -271,8 +320,10 @@ final class AppStore: ObservableObject {
 
     func loadHubCard(_ id: String) async {
         let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? id
-        do { hubCard = try await client.get("/api/models/hub?id=\(encoded)") }
-        catch { lastError = error.localizedDescription }
+        do {
+            hubCard = try await client.get("/api/models/hub?id=\(encoded)")
+            clearPageError(source: "model-card")
+        } catch { recordPageError(error, source: "model-card") }
     }
 
     func pullHub(repoId: String, assignRole: String? = nil) {
@@ -416,19 +467,36 @@ final class AppStore: ObservableObject {
     }
 
     func loadDFlash() async {
-        do { dflash = try await client.get("/api/dflash") }
-        catch { lastError = error.localizedDescription }
-        recipes = try? await client.get("/api/recipes")
+        if dflash == nil { dflashLoadState = .loading }
+        if recipes == nil { recipesLoadState = .loading }
+        do {
+            dflash = try await client.get("/api/dflash")
+            dflashLoadState = .loaded
+            clearPageError(source: "dflash")
+        } catch {
+            dflashLoadState = dflash == nil ? .failed : .loaded
+            recordPageError(error, source: "dflash")
+        }
+        do {
+            recipes = try await client.get("/api/recipes")
+            recipesLoadState = .loaded
+        } catch {
+            recipesLoadState = recipes == nil ? .failed : .loaded
+        }
     }
 
     func loadEvents() async {
-        do { events = try await client.get("/api/events?limit=40") }
-        catch { lastError = error.localizedDescription }
+        do {
+            events = try await client.get("/api/events?limit=40")
+            clearPageError(source: "events")
+        } catch { recordPageError(error, source: "events") }
     }
 
     func loadServices() async {
-        do { services = try await client.get("/api/service/status") }
-        catch { lastError = error.localizedDescription }
+        do {
+            services = try await client.get("/api/service/status")
+            clearPageError(source: "services")
+        } catch { recordPageError(error, source: "services") }
     }
 
     func loadBenchmark() async {
@@ -447,44 +515,97 @@ final class AppStore: ObservableObject {
 
     // MARK: - Actions
 
-    func perform(_ name: String, _ work: @escaping () async throws -> Void) {
+    private func recordPageError(_ error: Error, source: String) {
+        pageErrorSource = source
+        pageError = (error as? APIError)?.message ?? error.localizedDescription
+    }
+
+    private func clearPageError(source: String? = nil) {
+        guard source == nil || pageErrorSource == source else { return }
+        pageErrorSource = nil
+        pageError = nil
+    }
+
+    func dismissPageError() {
+        clearPageError()
+    }
+
+    func retryPageError() {
+        let source = pageErrorSource
+        clearPageError()
+        Task { @MainActor in
+            switch source {
+            case "settings": await refreshConfig()
+            case "models": await loadModels()
+            case "model-search": await searchHub()
+            case "model-card":
+                if let id = hubSelectedId { await loadHubCard(id) }
+            case "dflash": await loadDFlash()
+            case "events": await loadEvents()
+            case "services": await loadServices()
+            default: await tick()
+            }
+        }
+    }
+
+    func retryRuntimeStatus() {
+        lastError = nil
+        Task { @MainActor in
+            await tick()
+            if backendReachable { await refreshConfig() }
+        }
+    }
+
+    func perform(
+        _ name: String,
+        showsInPopover: Bool = false,
+        _ work: @escaping () async throws -> Void
+    ) {
         guard busyAction == nil else { return }
         busyAction = name
-        lastError = nil
+        if showsInPopover {
+            lastError = nil
+        } else {
+            clearPageError()
+        }
         Task { @MainActor in
             defer { busyAction = nil }
             do {
                 try await work()
                 await tick()
             } catch {
-                lastError = (error as? APIError)?.message ?? error.localizedDescription
+                if showsInPopover {
+                    lastError = (error as? APIError)?.message ?? error.localizedDescription
+                } else {
+                    self.recordPageError(error, source: "action:\(name)")
+                }
             }
         }
     }
 
     func startRuntime() {
         Notifier.request()
-        perform("start") {
+        perform("start", showsInPopover: true) {
             let _: RuntimeStatus = try await self.client.post("/api/runtime/start")
             self.statusNotice = nil
         }
     }
 
     func stopRuntime() {
-        perform("stop") {
+        perform("stop", showsInPopover: true) {
             let _: RuntimeStatus = try await self.client.post("/api/runtime/stop")
         }
     }
 
     func restartRuntime() {
-        perform("restart") {
+        perform("restart", showsInPopover: true) {
             let _: RuntimeStatus = try await self.client.post("/api/runtime/restart")
             self.statusNotice = nil
         }
     }
 
     func setMode(_ mode: RuntimeMode) {
-        perform("mode") {
+        perform("mode", showsInPopover: true) {
             let _: RuntimeStatus = try await self.client.post("/api/runtime/mode", body: ModeBody(mode: mode.rawValue))
             await self.refreshConfig()
         }
@@ -492,7 +613,7 @@ final class AppStore: ObservableObject {
 
     func startControlPlane() {
         Notifier.request()
-        perform("control") {
+        perform("control", showsInPopover: true) {
             _ = ServiceSupervisor.startControlPlane()
             for _ in 0..<20 {
                 try? await Task.sleep(nanoseconds: 500_000_000)

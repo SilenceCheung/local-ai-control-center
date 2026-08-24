@@ -1,9 +1,19 @@
 import Foundation
 
 struct APIError: LocalizedError {
+    enum Kind: Equatable {
+        case transport
+        case http
+        case decoding
+        case request
+    }
+
     var status: Int
+    var path: String
+    var kind: Kind
     var message: String
     var errorDescription: String? { message }
+    var isReachabilityFailure: Bool { kind == .transport || status == 0 }
 }
 
 actor APIClient {
@@ -12,9 +22,13 @@ actor APIClient {
     private let decoder: JSONDecoder
     private let encoder: JSONEncoder
 
-    init(host: String = "127.0.0.1", port: Int = 8787) {
+    init(
+        host: String = "127.0.0.1",
+        port: Int = 8787,
+        sessionConfiguration: URLSessionConfiguration? = nil
+    ) {
         self.baseURL = URL(string: "http://\(host):\(port)")!
-        let cfg = URLSessionConfiguration.ephemeral
+        let cfg = sessionConfiguration ?? URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 330
         cfg.timeoutIntervalForResource = 330
         cfg.waitsForConnectivity = false
@@ -55,7 +69,7 @@ actor APIClient {
 
     private func send<T: Decodable>(_ path: String, method: String, body: Data?) async throws -> T {
         guard let url = URL(string: path, relativeTo: baseURL)?.absoluteURL else {
-            throw APIError(status: 0, message: "Invalid path \(path)")
+            throw APIError(status: 0, path: path, kind: .request, message: "Invalid path \(path)")
         }
         var req = URLRequest(url: url)
         req.httpMethod = method
@@ -64,19 +78,71 @@ actor APIClient {
             req.httpBody = body
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
-        let (data, resp) = try await session.data(for: req)
+        let data: Data
+        let resp: URLResponse
+        do {
+            (data, resp) = try await session.data(for: req)
+        } catch {
+            throw APIError(
+                status: 0,
+                path: path,
+                kind: .transport,
+                message: "Control plane request failed at \(path): \(error.localizedDescription)"
+            )
+        }
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
         if status == 0 {
-            throw APIError(status: 0, message: "Control plane is not reachable at \(baseURL.absoluteString)")
+            throw APIError(
+                status: 0,
+                path: path,
+                kind: .transport,
+                message: "Control plane is not reachable at \(baseURL.absoluteString)"
+            )
         }
         if status >= 400 {
-            throw APIError(status: status, message: Self.extractMessage(data, status: status))
+            throw APIError(
+                status: status,
+                path: path,
+                kind: .http,
+                message: Self.extractMessage(data, status: status)
+            )
         }
         do {
             return try decoder.decode(T.self, from: data)
         } catch {
-            throw APIError(status: status, message: "Unexpected response: \(error.localizedDescription)")
+            throw APIError(
+                status: status,
+                path: path,
+                kind: .decoding,
+                message: Self.describeDecodingError(error, path: path)
+            )
         }
+    }
+
+    static func describeDecodingError(_ error: Error, path: String) -> String {
+        guard let decodingError = error as? DecodingError else {
+            return "Unexpected response from \(path): \(error.localizedDescription)"
+        }
+
+        let description: String
+        switch decodingError {
+        case .keyNotFound(let key, let context):
+            description = "missing required field \(codingPath(context.codingPath, final: key))"
+        case .valueNotFound(_, let context):
+            description = "missing value at \(codingPath(context.codingPath))"
+        case .typeMismatch(let type, let context):
+            description = "expected \(String(describing: type)) at \(codingPath(context.codingPath))"
+        case .dataCorrupted(let context):
+            description = "invalid data at \(codingPath(context.codingPath))"
+        @unknown default:
+            description = error.localizedDescription
+        }
+        return "Unexpected response from \(path): \(description)."
+    }
+
+    private static func codingPath(_ path: [CodingKey], final: CodingKey? = nil) -> String {
+        let keys = path.map(\.stringValue) + [final?.stringValue].compactMap { $0 }
+        return keys.isEmpty ? "response body" : keys.joined(separator: ".")
     }
 
     private static func extractMessage(_ data: Data, status: Int) -> String {

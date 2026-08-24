@@ -6,12 +6,12 @@
 
 | 项 | 值 |
 |---|---|
-| 版本 | v0.4.3-dev · P0–P2 production hardening（2026-08-21） |
+| 版本 | **v0.5.1-agent** · 真机 L0–L6 签字（2026-08-23 晚 `LACC_L6_FULL=1`）。`dist/Local AI.app` **0.5.1 (23)** ad-hoc（`adhoc,runtime`）。**不可发行** |
 | 项目真实路径 | `~/AI/local-ai-control-center`（工作区 `Dflsh/local-ai-control-center` 是符号链接） |
 | Web 后台 | http://127.0.0.1:8787（**随 Local AI.app 会话**；默认 Quit 后释放，非登录常驻） |
 | 模型 API | http://127.0.0.1:8080/v1 · key `local` · 当前 model `Qwen3.8-27B-4bit`（`api.alias`；`alias_auto` 时随 Target 变） |
 | Runtime 内部口 | 127.0.0.1:18080（不对外） |
-| macOS App | `dist/Local AI.app` v0.4.0 · bundle `com.localai.controlcenter.app` · `en`+`zh-Hans` · Hardened Runtime。双轨已定：Developer ID 为当前主版本；Mac App Store 为独立架构支线，详见 `docs/DISTRIBUTION-STRATEGY.md` |
+| macOS App | `dist/Local AI.app` **v0.5.1 (23)**（本轮 `build_app.sh`）· bundle `com.localai.controlcenter.app` · `en`+`zh-Hans` · Hardened Runtime。无 Developer ID 不得公证。MAS 为独立 Track B |
 | Target | 当前官方配方：`lmstudio-community/Qwen3.8-27B-MLX-4bit`；Heretic 为可切换配方 |
 | Draft | 当前官方 DFlash2：`z-lab/Qwen3.8-27B-DFlash2`（`w4:gs64`） |
 | Fast 引擎 | `dflash serve`（**dflash-mlx 0.1.10**，固定上游 commit `60803233`；不是 z-lab PyPI `dflash`） · Safe 引擎 `mlx_lm server`（0.31.3） |
@@ -19,10 +19,10 @@
 | venv | `.venv`（Python 3.12.13，重建于 ~/AI 迁移后） |
 | 前端 | React+Vite+TS，构建产物 `frontend/dist`，由 Backend 静态托管 |
 | 配置唯一来源 | `config/config.yaml` |
-| 跨进程状态 | `data/runtime_state.json` · `data/gateway_stats.json` · `data/lacc.db`(SQLite) |
+| 跨进程状态 | `data/runtime_state.json` · `data/gateway_stats.json` · `data/response_memory.json` · `data/lacc.db`(SQLite) |
 | launchd | `com.localai.controlcenter.{backend,gateway}`（`RunAtLoad=false`；KeepAlive 仅在 job 已 load 时崩溃拉起。默认 Quit 会 `bootout`） |
-| CLI | `~/.local/bin/local-ai {start,stop,restart,status,benchmark,logs,open,app}` |
-| 必检 | `.venv/bin/python -m pytest -q --ignore=backend/tests/test_api.py --ignore=backend/tests/test_agent_loop.py`（当前 80 passed）· `cd frontend && pnpm build && pnpm lint` · App：`bash scripts/build_app.sh`。实时 Agent 用例必须单独串行跑并记录队列状态，不能混在普通单测里宣称通过 |
+| CLI | `~/.local/bin/local-ai {start,stop,restart,restart-gateway,status,benchmark,logs,open,app}`。改网关用 `restart-gateway` / `scripts/restart_gateway.sh`，**不要** `local-ai restart`（那会动 18080） |
+| 必检 | `.venv/bin/python -m pytest -q --ignore=backend/tests/test_api.py --ignore=backend/tests/test_agent_loop.py` · `cd frontend && pnpm build && pnpm lint` · App：`bash scripts/test_swift.sh && bash scripts/build_app.sh`。实时 Agent 用例必须单独串行跑并记录队列状态。生产力签字：`.venv/bin/python scripts/productivity_matrix.py` → `docs/AGENT-PRODUCTIVITY-EVIDENCE.md`。任务完成**一类**（空目录新建文件必须落盘，不限 HTML）：`.venv/bin/python scripts/check_artifact_job.py` 或 `--only L6`；全套 `LACC_L6_FULL=1`。`soak_agent_serial.py` 只是 L2 附属，不是生产签名 |
 
 ## 接手必读（5 分钟）
 
@@ -32,11 +32,236 @@
 4. 项目**必须**在 `~/AI/`：macOS TCC 拦截 launchd 访问 Desktop（实测 exit 78，`ls` 都会 Operation not permitted）。
 5. **菜单栏 App 消费 `/api`，同时拥有会话生命周期**：打开 App 拉起 8787/8080（不自动加载 27B）；Start 加载模型；Stop 只卸载；**默认 Quit 卸载模型并 bootout 控制面**（Settings 可「退出后保持 API」）。Swift 模型字段必须跟 `backend/api/routes.py` 的 snake_case JSON 对齐（`convertFromSnakeCase`）。构建只能走 `scripts/build_app.sh`。UI 字符串走 `Support/{en,zh-Hans}.lproj/Localizable.strings` + `L10n.t`；**必须显式加载 `.lproj` 包**（`system` 下任意 `zh*` 系统语言 → 简体），禁止只依赖 `Bundle.main` 自动匹配。Web 走 `frontend/src/i18n/`。可选覆盖写入 `config.yaml` 的 `ui.language`（App 在 **Settings** 改语言，菜单栏 Popover 不再放语言选择）。禁止写死 `/Users/<username>/...` 作为项目根。登录项启动的是 **App**，不是无界面 8787。**禁止** `pip install dflash` 覆盖 `dflash-mlx` 的 `dflash serve`。Fast 配方在 Settings：`heretic`（默认）与 `official_dflash2`。模型下载落到 `model_dirs` 里第一个非 HF hub 目录（默认 `~/.lmstudio/models/{org}/{name}`）；换库必须手动选文件夹或把文件夹拖到 Models / Settings General，禁止静默改路径。菜单栏状态图标必须是 **template SF Symbol**。Console 侧栏用 `HStack`+`List`，Models 检查器用页内 `HStack` 分栏，**禁止** `NavigationSplitView` / `HSplitView` / `.inspector` / `.searchable`（macOS 上会在后台线程建 `NSSplitViewController` 并 SIGABRT）。分发目标 Developer ID 公证（`scripts/notarize.sh`，profile `local-ai-notary` 或 `$NOTARY_PROFILE`），**不加 App Sandbox**。多层图标要 Icon Composer + Xcode，当前是单层 icns。
 6. **模型下载所有权与删除边界**：下载页只管理本 App 发起的任务，不能把其他软件下载留下的 `.part` 认领成“已暂停”。旧账本会与磁盘重新对账：外部已完成的 legacy 记录自动退场并触发模型库重扫；本 App 发起但被外部补完的任务标记 `completion_source=disk`。「从列表移除」只删账本；「清理下载残片」只删 `.part` 与 `.download-incomplete`；完整模型整目录删除只允许从「已安装」发起，API 要求 `scope=installed_model` + 精确 `confirm_model_id`。旧 `/models/pull/cancel` 等于暂停。
-7. **8080 是 Agent 协议网关**，不是聊天转发。Grok/Codex 的 `/v1/responses`、Chat `tool_choice`、Claude Code 的 `/v1/messages` 在 `backend/compat/` 译成引擎 Chat Completions。默认 production 配方：输出上限 4096、工具任务关闭隐藏思考、最多 2 个等待、排队 60 秒；显式 `X-LocalAI-Profile: deep` 才放到 16384。相同请求不会重复入队。改网关后必须重启 **gateway 进程**。
+7. **8080 是 Agent 开发运行时**，不是聊天转发。四份 P0 契约见 `docs/AGENT-CONTRACTS.md`。Grok/Codex 的 `/v1/responses`、Chat `tool_choice`、Claude Code 的 `/v1/messages` 在 `backend/compat/` 译成引擎 Chat Completions。Codex `previous_response_id` 落盘 `data/response_memory.json`（最多 32 条，原子写）。Codex 的 `role: developer` 必须先映射成 `system`，否则 Qwen 回引擎 404 `Unexpected message role.`。Claude 429 使用 Anthropic `type=error` 信封，避免显示「模型不存在」。默认 production 配方：输出上限 4096、工具任务关闭隐藏思考、最多 2 个等待、排队超时默认对齐 **300s production deadline**（可被占槽剩余截止拉长）；429 必须区分 `local_queue_full` / `local_queue_timeout` / `duplicate_inflight`。**新建文件一类**（HTML / Python / markdown，不是「只验鹈鹕 HTML」）大产出可自动升到 `artifact`（8192 / 450s）；普通修文件不升档。`X-LocalAI-Profile: production` 锁定 4096；显式 `deep` 才放到 16384。Settings「Agent 单轮输出预算」(`runtime.default_max_tokens`) 是推荐的 `CLAUDE_CODE_MAX_OUTPUT_TOKENS` 与 artifact 上限（配置 4096 时仍推荐 **8192**），不要设 64000。Claude「超过 64000 输出 token」是**客户端输出帽**，不是 App 最大上下文（128K）；把上下文拨到 256K 修不了。网关裁过的 `length` 对 Anthropic 回 `stop_reason=end_turn`（未裁才是 `max_tokens`），`finish_class` 仍是 `budget_exhausted`。`finish_reason=length` 是预算用尽，不是崩溃。空目录 `*.html` / `*.py` nomatch 不是网关故障。真机任务完成看 L6 类门禁，不是只看 HTTP 200。相同请求不会重复入队。改网关后必须重启 **8080 only**：`bash scripts/restart_gateway.sh` 或 `local-ai restart-gateway`（断言 18080 PID 不变且 `model_loaded`）。**不要** `local-ai restart`。Agents 页 `tools`/`long_request` 只允许 `evidence` 或 `absent`。真机签字只认 `docs/AGENT-PRODUCTIVITY-EVIDENCE.md`（当前 L0–L6；`signed_through=L5` 仍是取消/会话门槛，L6 是落盘类）。
 
 > **分发决策（2026-08-21）**：Developer ID + 公证继续作为 Track A 主版本，且保持无 Sandbox；Mac App Store 是 Track B 独立架构支线，必须独立 target、bundle id、entitlements、helper、文件权限与发布门禁。不得给 Track A 直接打开 Sandbox。完整边界见 `docs/DISTRIBUTION-STRATEGY.md`。
 
 ## §0 变更日志（倒序）
+
+### 0.0 · 2026-08-23 — 对上一轮矩阵做独立复验（第二遍）
+
+| 主题 | 说明 | 关键文件 |
+|---|---|---|
+| 对账 | 不沿用口头结论。先独立核 L0/烟测/64K 裁剪/App API，再整表重跑 | 本条 |
+| 独立核 | 27B 仍 61647；Chat `ok` 0.43s；Anthropic 64000→4096 `clipped=true`（短答 `finish=completed`，只证明裁剪，不证明 length 映射）；64K 映射靠 pytest 21 条 | 8080 / 8787 live |
+| 整表第二遍 | `LACC_L6_FULL=1` **413s**。L0–L6 再过。四家 yard 各 4/4。Claude uuid `6fbea8a7…`（与上一轮 `3ac77997…` 不同） | `docs/AGENT-PRODUCTIVITY-EVIDENCE.md` |
+| L5 | queued 0.1s；prefill **52.1s slow**（上一轮 55.7s）；decode 8.5s。仍不宣称 Metal | L5 phases |
+| 收工 | 8787=59928 / 8080=59764 / 18080=61647 未换。槽空。后再烟测 `ok` 0.48s | `/health` |
+
+**验收重点 / 本轮实跑**
+
+1. 第二遍同样 `signed_through=L5`，`v051_eligible=true`，`artifact_signed=true`（L6 3/3）
+2. 上一轮结论可复现。未 Start/Stop 27B。未宣称硬停。未跑 2h soak
+3. 纠正口径：真机短答的 `end_turn` 是引擎正常停，不是 `length` 重映射；`length`→`end_turn` 由离线 pytest 钉住
+
+### 0.0 · 2026-08-23 — 64K 改完后完整真机复测（App + 网关 + 27B）
+
+| 主题 | 说明 | 关键文件 |
+|---|---|---|
+| 拉起 | 27B 原为 stopped。`local-ai start` → official DFlash2，`engine=dflash-mlx`，18080 pid **61647**。8080 **59764** / 8787 **59928** 未换 | CLI / `/health` |
+| 离线 | pytest **117 passed**；Swift **5/5**。菜单栏 App 进程在跑（`LocalAI` 40306） | `backend/tests` `scripts/test_swift.sh` |
+| 烟测 | Chat `ok` 0.45s。Anthropic `max_tokens=64000` → 裁 **4096**，`budget_clipped=true`，短答 `stop_reason=end_turn` | 8080 live |
+| 矩阵 | `LACC_L6_FULL=1` `productivity_matrix.py` **431s**。L0–L6 pass。四家 yard 各 4/4 | `docs/AGENT-PRODUCTIVITY-EVIDENCE.md` |
+| 取消 | L5 queued 0.1s；prefill 槽空 **55.7s**（slow，非 Metal）；decode 8.7s。收工槽空 `active=0` | L5 phases |
+
+**验收重点 / 本轮实跑**
+
+1. `signed_through=L5`，`v051_eligible=true`，`long_run_signed=true`，`artifact_signed=true`（L6 3/3）
+2. 矩阵后烟测仍 `ok` 0.45s。18080 pid 仍 61647。未 `local-ai restart`。未宣称 Metal 硬停。未跑 2h soak
+3. `errors_total=167` 是累计 lifetime，不是本轮失败数。`last_reject_code=None`
+
+### 0.0 · 2026-08-23 — Claude 64K 输出帽：文案 + 协议诚实 + 单一预算旋钮
+
+| 主题 | 说明 | 关键文件 |
+|---|---|---|
+| A 文案 | Agents / Settings 写明 64K 是 Claude **客户端输出帽**，不是 App 最大上下文。推荐 `CLAUDE_CODE_MAX_OUTPUT_TOKENS=8192` | `backend/integrations/agents.py` `frontend/src/i18n/catalog.ts` `apps/LocalAIApp/Support/{en,zh-Hans}.lproj/Localizable.strings` |
+| B 协议 | 网关已裁剪且引擎 `length` → Anthropic `stop_reason=end_turn`（未裁仍是 `max_tokens`）。`finish_class` 仍为 `budget_exhausted` | `backend/compat/anthropic.py` `backend/gateway.py` |
+| C 旋钮 | `runtime.default_max_tokens` = Agent 单轮输出预算。配置 4096 时推荐/artifact 仍是 **8192**。未改 `config.yaml` 默认 4096，未把输出抬到 64000 | `backend/core/config.py` `agent_output_budget()` |
+| 观测 | `/gateway/stats` 增加 `agent_output_budget` / `production_max_tokens` / `deep_max_tokens`。API/总览显示「客户端 → 网关 · 引擎」 | `backend/gateway.py` `frontend/src/pages/{Overview,ApiPage,Settings}.tsx` |
+
+**验收重点 / 本轮实跑**
+
+1. 离线 pytest **117 passed**（忽略 live `test_api.py` / `test_agent_loop.py`）：32000→4096、HTML 升 8192、未裁 `length`→`max_tokens`、已裁 `length`→`end_turn`
+2. 前端 vitest **9 passed** + `pnpm build`；Swift `test_swift.sh` **5/5**
+3. 当时 27B 已是 `stopped`（18080 未听），官方 `restart-gateway` 会拒绝。只重拉了 8080（41399→59764）和 8787（41398→59928），**18080 全程 None，未 Start/Stop 27B**。新网关 `agent_output_budget=8192` / `production_max_tokens=4096` / `deep_max_tokens=16384`。未宣称 Metal 硬停。未把输出抬到 64000
+
+### 0.0 · 2026-08-23 — 四家 P0 + L6 全类真机矩阵
+
+| 主题 | 说明 | 关键文件 |
+|---|---|---|
+| 拉起 | 8787/8080/18080 全停；`local-ai start` 官方 DFlash2，`mode_used=dflash` | CLI / `runtime_state.json` |
+| 矩阵 | `LACC_L6_FULL=1` `productivity_matrix.py` 355s。L0–L6 pass。四家 yard 各 4/4 | `docs/AGENT-PRODUCTIVITY-EVIDENCE.md` |
+| 落盘类 | `demo.py` / `demo.html` / `README.md` 均落地；create-file 升 artifact 8192 | `backend/job_stability.py` |
+| 诚实上限 | L5 prefill 取消槽空 45s，非 Metal 硬停。Grok 辅流等主任务 ~50s。未跑 2h soak | L5 phases |
+
+**验收重点 / 本轮实跑**
+
+1. 离线 pytest 112 passed；矩阵 `signed_through=L5`，`v051_eligible=true`，`artifact_signed=true`（L6 3/3）
+2. 烟测 `ok` 0.45s / TTFT 0.34s。L4 20/20，0 次 `local_queue_timeout`
+3. 未抬 `MAX_QUEUE`。未宣称 Metal 硬停。未 Stop 27B（收工时仍 running）
+
+### 0.0 · 2026-08-23 — 任务完成是一类问题，不是「写一只鹈鹕 HTML」
+
+| 主题 | 说明 | 关键文件 |
+|---|---|---|
+| 类定义 | 同一失败族：静默裁预算、空目录 glob nomatch、把文件倒进聊天。HTML / Python / markdown 都算 create-file | `backend/job_stability.py` |
+| 升档 | 客户端 ≥8192 且像**新建文件**才升 artifact。`fix foo.py` 仍 4096。trace 记 `job_kind` | `backend/gateway.py` |
+| L6 | 默认 live 代表例 `empty_write_py`；`LACC_L6_FULL=1` 才跑 HTML + glob 恢复。不改变 L5 / v051 | `scripts/productivity_matrix.py` `scripts/check_artifact_job.py` |
+| 契约 / 文案 | L6 不再写成「空目录写 HTML」单点；Agents 指引改成「整份文件」 | `docs/AGENT-CONTRACTS.md` `docs/P0-P2-PRODUCTION-READINESS.md` `frontend/src/i18n/catalog.ts` |
+
+**验收重点 / 本轮实跑**
+
+1. pytest（忽略 live）→ **112 passed**（+7：类定义 / 裁判 / Python 升档 / `job_kind`）
+2. `pnpm exec vitest` i18n → 5/5；`tsc --noEmit` 通过。8080/18080 **未监听**，未 `restart-gateway`，未 Start/Stop 27B。L6 真机仍 **未签**
+3. 未抬 `MAX_QUEUE`。未把一只鹈鹕 HTML 当整类通过
+
+### 0.0 · 2026-08-23 — Agent 任务稳定性：预算诚实 + artifact 升档 + L6
+
+| 主题 | 说明 | 关键文件 |
+|---|---|---|
+| 诚实契约 | 裁预算时注入 system 作业约束。`finish_reason=length` → `finish_class=budget_exhausted`，计 `budget_exhausted_total`，不进 `errors_total` | `backend/gateway.py` |
+| artifact 档 | 客户端 ≥8192 且 user 像写 HTML/SVG/文件时升到 8192/450s。`X-LocalAI-Profile: production` 锁定。`deep` 仍显式 | `backend/gateway.py` `_apply_request_policy` |
+| UI | Overview / API / App 显示「客户端 N → 实际 M」和预算用尽。Agents Claude 指引补 Write 与空 glob | `Overview.tsx` `ApiPage.tsx` `PagesCore.swift` `PagesDFlash.swift` `catalog.ts` |
+| L6 门禁 | 空目录 Claude Code 必须落盘 HTML。`scripts/check_artifact_job.py` / `productivity_matrix.py --only L6`。不改变 L5 / v051 签字定义 | `scripts/productivity_matrix.py` `scripts/check_artifact_job.py` |
+
+**验收重点 / 本轮实跑**
+
+1. pytest（忽略 live）→ **105 passed**（+5：注入 / artifact 升档 / 锁定 / length 非错误）
+2. `pnpm exec tsc --noEmit` + i18n vitest → 5/5；`pnpm build` → `frontend/dist` 已更新。`bash scripts/test_swift.sh` → **5/5**
+3. 本轮结束时 8080/18080 未监听，未 `restart-gateway`，未 Stop/Start 27B。L6 真机 **未跑**（runtime down → `skipped`）。未抬 `MAX_QUEUE`。未把 deep 当默认
+
+### 0.0 · 2026-08-23 — B2 诚实取消 + A4 打包 0.5.1
+
+| 主题 | 说明 | 关键文件 |
+|---|---|---|
+| B2 上游 | `dflash-mlx 0.1.10` / mlx_lm `ctx.stop()` 只在生成结束后的 `finally` 调用，**没有**公开 Metal interrupt。不 pin 引擎、不装硬取消 | `.venv/.../dflash_mlx/` `mlx_lm/server.py` |
+| 取消契约 | `POST /gateway/requests/{id}/cancel` 增加 `hard_cancel=false`、`metal_interrupt=absent`。`/gateway/stats` 的 scheduler 同步这两项 + `engine_generation_active` | `backend/gateway.py` |
+| UI 真值 | Overview / API / DFlash 取消按钮旁写明：只停网关；冷前缀 GPU 可能再跑完这一段 | `Overview.tsx` `ApiPage.tsx` `PagesCore.swift` `PagesDFlash.swift` |
+| A4 打包 | 源码已是 0.5.1 (23)；本轮 `build_app.sh` 打进 `dist/`。仍为 ad-hoc，不公证 | `scripts/build_app.sh` |
+
+**验收重点 / 本轮实跑**
+
+1. pytest（忽略 live）→ **100 passed**；`pnpm exec tsc --noEmit` + i18n vitest → 5/5；`pnpm build` → `frontend/dist` 含取消真值文案；`bash scripts/test_swift.sh` → **5/5**
+2. `bash scripts/restart_gateway.sh`：18080 PID **53705 不变**；8080 `61569→63791`；`/gateway/stats.scheduler` = `{hard_cancel:false, metal_interrupt:"absent", engine_generation_active:false}`
+3. `bash scripts/build_app.sh` → `dist/Local AI.app` **0.5.1 (23)**，签名 `adhoc,runtime`，包内已有 `api.cancel.hint`
+4. 8787 `/api` 服务器卡片可见「Stops this gateway turn… not a Metal interrupt.」
+5. 未宣称 Metal 硬停。未 Stop 27B。未公证。未跑 2h soak
+
+### 0.0 · 2026-08-23 — A1–A3 + B1：口径、8080-only 重启、Agents 文案、三阶段取消门禁
+
+| 主题 | 说明 | 关键文件 |
+|---|---|---|
+| A1 口径 | P0–P2 §4/§5 与已签 L5 对齐；1–5 有证据，6 门禁已写，7–8 未做。禁止把软取消写成硬停 | `docs/P0-P2-PRODUCTION-READINESS.md` |
+| A2 8080-only | `local-ai restart-gateway` / `scripts/restart_gateway.sh`：只动 8080，18080 PID 必须不变且 `model_loaded` | `cli/local_ai.py` `scripts/restart_gateway.sh` |
+| A3 文案 | Web/App Agents 不再回退后端英文 `instructions`/`contract_note`；只用 `instruction_key` / `instruction_key_note` | `Agents.tsx` `PagesMore.swift` `catalog.ts` |
+| B1 取消门禁 | L5 拆 queued / prefill / decode；软取消 + follow-up 签 L5；>10s 记 `slow`，`hard_cancel=not_claimed` | `scripts/productivity_matrix.py` |
+| 排队取消缺口 | 等待者拿到锁后未再看 `cancel_requested`，会在占槽者被取消后跑成 200。acquire 后复检并放锁 | `backend/gateway.py` `backend/tests/test_gateway_http.py` |
+
+**验收重点 / 本轮实跑**
+
+1. `.venv/bin/python -m pytest -q --ignore=backend/tests/test_api.py --ignore=backend/tests/test_agent_loop.py` → **100 passed**
+2. `pnpm exec tsc --noEmit` + i18n vitest → 通过（5 tests）；`pnpm build` → `frontend/dist` 已更新。`bash scripts/test_swift.sh` → **5/5**
+3. `bash scripts/restart_gateway.sh` → 18080 PID **53705 不变**；8080 `55997→61139→61569`；`model_loaded=true`
+4. `productivity_matrix.py --only L5` → **pass**；queued 409；prefill **slow 32.5s**；decode 5.5s 但 `engine_busy`；`hard_cancel=not_claimed`
+5. 未 Stop 27B。未公证。未跑 `build_app.sh`
+
+### 0.0 · 2026-08-23 — v0.5.1-agent：27B 真机 L0–L5 + Codex developer 角色
+
+| 主题 | 说明 | 关键文件 |
+|---|---|---|
+| 真机签字 | 用户授权 Start 27B。官方 DFlash2 已加载。全矩阵 `signed_through=L5`，`v051_eligible=true`，`long_run_signed=true` | `scripts/productivity_matrix.py` `docs/AGENT-PRODUCTIVITY-EVIDENCE.md` |
+| P0 yard | Claude/`ccb`、Codex、Grok、OpenCode 各 referee **4/4**。Codex 首轮失败，sanitize 后单独复测 + 全矩阵复跑均过 | `backend/tests/fixtures/agent_yard/` |
+| Codex 角色 | `developer`/`instruction`→`system`，`function`→`tool`，未知→`user`。引擎 404 `Unexpected message role.` 是 sanitize 漏映射，不是缺模型 | `backend/compat/sanitize.py` `backend/tests/test_compat.py` |
+| 8080 重启 | 改 sanitize 后只重启 gateway；必须 `Popen(..., start_new_session=True)`。18080 PID 保持 LISTEN，未 Stop 27B | `backend/gateway.py` |
+| 版本 | 源码 **0.5.1 (23)**。`dist/` 需重新 `build_app.sh`。无 Developer ID：不公证、不可发行。硬 Metal 取消仍未宣称 | `Info.plist` `Theme.swift` |
+
+**验收重点 / 本轮实跑**
+
+1. `.venv/bin/python -m pytest -q --ignore=backend/tests/test_api.py --ignore=backend/tests/test_agent_loop.py` → **99 passed**
+2. 真机 `backend/tests/test_agent_loop.py` → **5 passed / 7.74s**
+3. Codex 单独 yard（sanitize 后）→ `status=pass`、referee 4/4、~66s
+4. `.venv/bin/python scripts/productivity_matrix.py` → `{"ok": true, "signed_through": "L5", "v051_eligible": true, "long_run_signed": true}`（~327s）
+5. 未 Stop 27B。无 Developer ID：不公证。未跑 `build_app.sh`（源码版本已改，包内仍是旧 0.5.0，直到下次打包）
+
+### 0.0 · 2026-08-23 — Agent 开发运行时契约 + 生产力矩阵（未标 v0.5.1）
+
+| 主题 | 说明 | 关键文件 |
+|---|---|---|
+| 契约 | 四份 P0（Claude/CodeG、Codex、Grok、OpenCode）+ P1 声明 Cursor/Cline/Roo 共用 OpenCode Chat，不做假「已适配」 | `docs/AGENT-CONTRACTS.md` |
+| 生产力场 | 隔离 `agent_yard`（4 个故意失败的测试）+ 去敏 corpus；默认 pytest 不收集 yard | `backend/tests/fixtures/agent_yard/` `backend/tests/fixtures/agent_corpus/` `pytest.ini` |
+| 验收真值 | Agents 五级里 tools/long_request 改为 `evidence`/`absent`；展示最近请求 id 与拒绝码 | `backend/integrations/agents.py` `PagesMore.swift` `Agents.tsx` |
+| Codex 记忆 | `previous_response_id` 原子落盘 `data/response_memory.json`，8080 重启可回放 | `backend/compat/store.py` |
+| Claude 429 | Anthropic 方言 429 用 `type=error` 信封，并写明「不是缺模型」 | `backend/gateway.py` |
+| 矩阵 | L0–L5 编排；20×ok soak 降为 L2 附属。本轮 Runtime/8080 未监听，不 Start 27B | `scripts/productivity_matrix.py` `docs/AGENT-PRODUCTIVITY-EVIDENCE.md` |
+
+**验收重点 / 本轮实跑**
+
+1. `.venv/bin/python -m pytest -q --ignore=backend/tests/test_api.py --ignore=backend/tests/test_agent_loop.py` → **97 passed**
+2. `bash scripts/test_swift.sh` → **5/5 passed**
+3. `pnpm exec tsc --noEmit` + `vitest src/i18n/catalog.test.ts` → 通过；en/zh strings 469/469 无漂移
+4. `.venv/bin/python scripts/productivity_matrix.py` → **signed_through=L1**；L0/L2–L5 skipped（Runtime 未运行）。`v051_eligible=false`，`long_run_signed=false`
+5. 8080/18080 均未监听：未重启 gateway，未 Start/Stop 27B。无 Developer ID：不公证。未标 **v0.5.1-agent**（L0–L3 真机未过）。当前可日用协议层，**未签长期生产力**
+
+### 0.0 · 2026-08-23 — v0.5.0 收口：last_reject_code 契约 + 去 Heretic 假默认
+
+| 主题 | 说明 | 关键文件 |
+|---|---|---|
+| 网关观测 | `/gateway/stats` 文档化 `scheduler.last_reject_code`。满员/超时/去重三条路径都会写入；去重 409 以前只加计数、不回写 code | `backend/gateway.py` `backend/tests/test_gateway_http.py` |
+| 真值 | Overview / API 在配置未到前不再用 `Qwen3.8-27B-Heretic-8bit` 冒充 alias；Web Overview 未拿到 runtime 时 Mode 显示 —，并补齐主动作 / 阻塞项 | `AppStore.swift` `PagesCore.swift` `Overview.tsx` `ApiPage.tsx` |
+| 文档 | §2 补 `/gateway/stats` 契约；§14 增加「网关队列 / 429 口径」行；README / P0–P2 不再把历史 60s `local_queue_full` 写成当前结论 | `docs/HANDOVER-CODEX.md` `README.md` `docs/P0-P2-PRODUCTION-READINESS.md` |
+
+**验收重点 / 本轮实跑**
+
+1. `.venv/bin/python -m pytest -q --ignore=backend/tests/test_api.py --ignore=backend/tests/test_agent_loop.py` → **89 passed**
+2. `bash scripts/test_swift.sh` → **5/5 passed**
+3. `pnpm exec tsc --noEmit` + `vitest src/i18n/catalog.test.ts` → 通过（5 tests）
+4. `.venv/bin/python scripts/soak_agent_serial.py` → **skipped: runtime down**（8080/18080 均未监听；不 Start 27B）
+5. 无 Developer ID：不公证、不宣称可发行。未跑 `build_app.sh`（27B 未加载，但本轮只改源码/文档，避免无谓打包）
+
+### 0.0 · 2026-08-23 — v0.5.0 本机生产力升级（W0–W6）
+
+| 主题 | 说明 | 关键文件 |
+|---|---|---|
+| W1 429 口径 | 满员=`local_queue_full`，等待超时=`local_queue_timeout`，去重=`duplicate_inflight`。默认排队超时 300s，并可继承占槽剩余 deadline。禁止加大 MAX_QUEUE | `backend/gateway.py` `backend/tests/test_gateway_http.py` |
+| 实时用例 | `test_agent_loop.py` 串行、先等槽空、模型跟 `api.alias` | `backend/tests/test_agent_loop.py` |
+| W2 真值 | DFlash/Settings 加载前不再用 `heretic`/`off` 冒充；loading/failed 占位 | `PagesDFlash.swift` `PagesMore.swift` `DFlash.tsx` |
+| W3 可观测 | 重要日志去掉裸词 `model`，健康探测 `/v1/models` 不进重要视图；API 展示最近 429 原因与错误率 | `backend/services/logs.py` `PagesDFlash.swift` `ApiPage.tsx` |
+| W4 决策 | Overview 三层：能否干活 / 主动作 / 阻塞项。Agent 共用端点 + 五级验收 + `instruction_key` | `PagesCore.swift` `PagesMore.swift` `backend/integrations/agents.py` |
+| W5 版本 | 营销版本统一 **0.5.0 (22)**。串行 soak：`scripts/soak_agent_serial.py` → `docs/SOAK-EVIDENCE-2026-08-23.md` | `Info.plist` `README.md` |
+| W6 发行 | 无 Developer ID 则保持 ad-hoc，**不得宣称可发行**。MAS Track B 延期 | `scripts/release_check.sh` |
+
+**验收重点 / 本轮实跑**
+
+1. `.venv/bin/python -m pytest -q --ignore=backend/tests/test_api.py --ignore=backend/tests/test_agent_loop.py` → **89 passed**
+2. `bash scripts/test_swift.sh` → **5/5 passed**
+3. `pnpm exec tsc --noEmit` + `vitest src/i18n/catalog.test.ts` → 通过
+4. `.venv/bin/python scripts/soak_agent_serial.py` → **skipped**（Runtime 未运行；不自动 Start 27B）。证据：`docs/SOAK-EVIDENCE-2026-08-23.md`
+5. `security find-identity -p codesigning` → **0 valid identities**。W6 公证未开工，当前包不得称为可发行
+
+### 0.0 · 2026-08-23 — W0 收口：错误恢复工作区 + 08-22 体验审计落档
+
+| 主题 | 说明 | 关键文件 |
+|---|---|---|
+| 错误真相层 | 工作区已有的 v0.4.1 App 错误恢复（transport/HTTP/decoding 分型、schema 错误不冒充离线、局部错误不污染 Runtime popover）作为 v0.5 升级基线收口，本条不改业务语义 | `APIClient.swift` `AppStore.swift` `ErrorRecoveryTests.swift` `scripts/test_swift.sh` |
+| 体验审计 | 2026-08-22 Phase 1 仅审计、未改业务逻辑/API/数据模型。结论与 Phase 2 顺序见该文档；本条只落档，不在 W0 做体验改造 | `docs/MACOS-PRODUCT-EXPERIENCE-AUDIT-2026-08-22.md` |
+| 升级方案 | 北极星：本机 Agent 连续可用 + 界面真值。W1 拆 429 口径，W2 去 DFlash 假默认值，W6 无 Developer ID 不得宣称可发行 | `docs/HANDOVER-CODEX.md` |
+
+**验收重点**
+
+1. `bash scripts/test_swift.sh` → Swift 测试通过
+2. 审计文档声明「未改业务代码」；W0 不改网关队列或配方语义
+
+### 0.0 · 2026-08-21 — v0.4.1 App 错误真相层与自动恢复
+
+| 主题 | 说明 | 关键文件 |
+|---|---|---|
+| 根因 | Swift 解码异常只显示系统通用文案，丢失接口与字段路径；任意 schema 错误都会把控制面标成离线；恢复后的健康轮询只在“此前离线”时清旧错误，造成菜单栏红框长期残留 | `APIClient.swift` `AppStore.swift` |
+| 诊断 | `APIError` 区分 transport / HTTP / decoding / request；解码失败明确显示 endpoint、缺失字段或类型路径；schema 错误不再伪装成网络断开 | `APIClient.swift` |
+| 恢复 | 核心三接口完成一次健康轮询即清除旧 Runtime 错误；菜单栏“重试”只重新读取状态，不重启、不卸载、不修改模型与配置 | `AppStore.swift` `StatusPopover.swift` |
+| 隔离 | Models、DFlash、Services 等局部加载错误只在 Console 当前页面显示，可重试或关闭，不再污染 Runtime popover；切页自动收起旧页面错误 | `AppStore.swift` `ConsoleView.swift` `Theme.swift` |
+| 回归 | 新增 4 项 Swift 测试覆盖字段路径、旧错误清除、schema 错误保持在线、局部错误隔离；CLT-only 机器用 `scripts/test_swift.sh` 补齐 Testing framework 搜索路径 | `Package.swift` `Tests/LocalAITests/ErrorRecoveryTests.swift` `scripts/test_swift.sh` |
+
+验证：Swift 4/4 passed；release App v0.4.1 (21) 构建通过，`codesign --verify --deep --strict` 与 plist/strings 均通过。打包全过程未中断在线 Runtime，8787/8080/18080 持续 LISTEN，Target/Draft 仍 loaded。当前签名为 `adhoc,runtime`，没有 Developer ID，不得称为已公证生产发行版。运行中的旧 App 进程需要正常退出并重新打开一次，才会加载 v0.4.1 UI；退出前先确认当前 Agent 请求已结束。
 
 ### 0.0 · 2026-08-21 — 下载账本所有权与外部模型完成态对账
 
@@ -700,7 +925,10 @@
 - dflash `/metrics`（dflash-mlx 0.1.8）：推理中读 `current_request.{decode_tok_s,acceptance_rate,ttft_s}` 与 `rates.active_decode_tok_s`、`memory.rss_gb`；`rates.average_decode_tok_s` 与 `recent_requests` 在请求结束前经常为空。旧字段仍作回退。映射见 `runtime_fields_from_dflash`。
 - 公开模型名：`api.alias` + `api.alias_auto` + `api.alias_source`。自动名由 `pretty_alias(target)` 生成。Gateway `/v1/models` 列出 alias（及 Target id）。请求体里的 model 一律重写成已加载路径。
 - **流式思考字段差异**（踩过的坑）：dflash=`delta.reasoning_content`，mlx_lm=`delta.reasoning`——计 token 两个都要认。
-- **Agent 协议**：网关把 `/v1/responses`、`/v1/messages` 译成上游 `/v1/chat/completions`。`tool_choice` 函数指定降为 `auto`。`previous_response_id` 进程内最多记 32 条，**流式回合必须连 `tool_calls` 一起记**。心跳 `: keepalive` 每 15s，且不得取消上游 `aiter_bytes`。Claude Code/CodeG：规范化 path 里的 `?beta=true` 与双斜杠；提供 `/v1/messages/count_tokens` 与 `/api/hello`；**流式完成前不放引擎锁**；把后置 `system` 折到开头。契约见 `backend/tests/test_compat.py`、`test_gateway_http.py`、`test_agent_loop.py`。
+- **Agent 协议**：网关把 `/v1/responses`、`/v1/messages` 译成上游 `/v1/chat/completions`。`tool_choice` 函数指定降为 `auto`。`previous_response_id` 最多记 32 条并原子写入 `data/response_memory.json`，**流式回合必须连 `tool_calls` 一起记**。心跳 `: keepalive` 每 15s，且不得取消上游 `aiter_bytes`。Claude Code/CodeG：规范化 path 里的 `?beta=true` 与双斜杠；提供 `/v1/messages/count_tokens` 与 `/api/hello`；**流式完成前不放引擎锁**；把后置 `system` 折到开头。`sanitize_chat_body` 先 `normalize_message_roles`（`developer`/`instruction`→`system`，`function`→`tool`，未知→`user`）再 `coalesce_system_messages`。Anthropic 429 使用 `type=error` 信封。契约见 `docs/AGENT-CONTRACTS.md`、`backend/tests/test_compat.py`、`test_gateway_http.py`、`test_agent_loop.py`、`test_agent_contracts.py`。生产力签字只认 `docs/AGENT-PRODUCTIVITY-EVIDENCE.md`（v0.5.1-agent = L5）。
+- **`GET /gateway/stats`**：进程内 `stats` + `inflight_requests`。`scheduler.last_reject_code` 是本 gateway 进程最近一次准入拒绝：`local_queue_full`（等待位已满，HTTP 429）/ `local_queue_timeout`（排队超过预算，HTTP 429）/ `duplicate_inflight`（相同请求已在途，HTTP 409）。`None` 表示启动后还没有拒绝。429 响应头 `X-LocalAI-Queue-Reason` 与 `error.code` 使用同一值。`scheduler.hard_cancel` 恒为 `false`，`metal_interrupt` 为 `absent`（dflash-mlx 0.1.10 无公开 interrupt）。`engine_generation_active` 表示 18080 `/metrics` 仍有 `current_request`。inflight 行含 `cancel_requested`。控制面 `GET /api/gateway/stats` 包一层 `{ok, live, stats}`。App / Web API 页读这个字段，禁止再把三种原因合成「错误+1」。
+- **取消**：`POST /gateway/requests/{id}/cancel` 返回 `{ok, hard_cancel:false, metal_interrupt:"absent", message}`。只停网关回合；冷 prefill 时 GPU 可能仍跑完这一段。禁止 UI 写成「10 秒硬停」。
+- **预算与任务完成（一类）**：裁 `max_tokens` 时注入 `Local runtime job rules`。inflight/recent 含 `budget_clipped`、`requested_max_tokens`、`finish_class`、`job_kind`。`length` → `budget_exhausted`，独立计数，不进 `errors_total`。网关已裁剪的 Anthropic `length` 对外是 `stop_reason=end_turn`，未裁才是 `max_tokens`。`GET /gateway/stats` 的 `scheduler` 另含 `agent_output_budget` / `production_max_tokens` / `deep_max_tokens`。空目录 `*.html` / `*.py` nomatch 不是网关故障。create-file 类定义在 `backend/job_stability.py`；L6 默认验写 `demo.py`，HTML 只是实例。`agent_output_budget()`：Settings ≥4096 时推荐/artifact=`max(knob,8192)`；普通回合仍默认 4096。
 
 ## §3 排障
 
@@ -721,7 +949,13 @@
 | Discover 搜索 502 / 没有推荐 | `huggingface_hub` 1.x 禁止 `list_models(direction=)`。空查询也会拉热门 MLX。改完必须重启 8787 |
 | 下载中断后从头开始 | v0.3.11 起半成品是 `{file}.part`。v0.3.16 用下载列表暂停/继续；删除才会清文件夹 |
 | 其他软件下载时，下载页没有“暂停”行 | 这是当前正确语义：下载页只管理本 App 发起的任务。外部完成后点 Rescan（若存在旧 legacy 记录会自动对账并重扫），模型应出现在“已安装”，不得恢复旧的自动认领行为 |
+| 点了取消 GPU 还在忙 | 这是当前真值，不是坏了。`POST /gateway/requests/{id}/cancel` 只停网关回合；`hard_cancel=false`，`metal_interrupt=absent`。冷 prefill 可能再跑 30s+。禁止写成「10 秒硬停」 |
+| Claude 要了 32000 却只写到一半 / 像报错 | 生产默认 4096。看 `finish_class=budget_exhausted` 和「客户端 N → 实际 M」。**新建文件**一类（不限 HTML）首轮会升到 artifact 8192。空 `*.html` / `*.py` nomatch 不是故障 |
+| Claude Code「exceeded the 64000 output token maximum」 | **客户端输出帽**，不是 App 最大上下文。设 `CLAUDE_CODE_MAX_OUTPUT_TOKENS=8192`（与 artifact 对齐），不要 64000，也不要把上下文拨到 256K。网关裁过的 `length` 现在回 `end_turn`，避免 Claude 把我们的 4096 裁剪误报成撞了 64k |
+| 429 / 409 分不清 | 看 `/gateway/stats` 的 `scheduler.last_reject_code` 或响应头 `X-LocalAI-Queue-Reason`：`local_queue_full` 是等待位满，`local_queue_timeout` 是排队超时，`duplicate_inflight` 是相同请求已在途（HTTP 409）。不要再把超时写成「队列满」 |
 | Grok/Codex 开始正常随后 Agent 退出 | 旧网关把 `/v1/responses` 原样转给 dflash（400），Chat 的 function `tool_choice` 也被拒。v0.4.0 在网关翻译。必须重启 **8080**。心跳不得 `wait_for` 取消上游读，否则预填充 >15s 会丢 chunk |
+| Codex 引擎 404 `Unexpected message role.` | Codex 把 instruction 标成 `developer`。Qwen 只认 system/user/assistant/tool。v0.5.1 `normalize_message_roles` 映射。改 sanitize 后只重启 8080（`start_new_session=True`），勿 Stop 27B |
+| 改网关却把 27B 卸了 | `local-ai restart` 走 Runtime restart。应使用 `local-ai restart-gateway` / `bash scripts/restart_gateway.sh`。脚本会核对 18080 PID |
 | CodeG/Claude CLI「模型不存在」或 HTTP 503 连打 | Claude 把 **HTTP 404** 一律说成模型不存在。① `?beta=true` 打进 path（v0.4.1 已规范化）；② 27B 刚 Start（网关重试并改 503）；③ CodeG 并行第二路在第一路 prefill 时打进来（v0.4.2 锁覆盖整段 SSE）；④ Claude 在 user 后再发一段 system，Qwen 拒绝（v0.4.2 合并到开头）。改网关后只重启 8080。CodeG 请 **新建会话**，不要接着失败的旧回合 |
 | 右键状态栏菜单往下跳 | 旧代码 `popUp` 锚在按钮上沿，且打开控制台会立刻切 `.regular`。v0.3.12 锚下沿并等菜单关闭再执行动作 |
 | 右键打开控制台闪退 SIGABRT | `NavigationSplitView` 后台 Auto Layout。v0.3.13 改 `HStack` 侧栏，禁止 SplitView |
@@ -744,7 +978,9 @@
 | 原生 macOS 菜单栏应用 | §0 + 速查表 + README「macOS 应用」+ `apps/LocalAIApp/` + `scripts/build_app.sh` |
 | Benchmark 口径 | §0 + §2 + README「Benchmark」（禁止改动固定 prompt 而不记录） |
 | Agent 协议（Responses / Anthropic） | §0 + §2 + README「Agent 接入」+ `backend/tests/test_compat.py` |
+| Agent 生产力矩阵 / 契约 | §0 + §2 + `docs/AGENT-CONTRACTS.md` + `docs/AGENT-PRODUCTIVITY-EVIDENCE.md` + `scripts/productivity_matrix.py` + `backend/job_stability.py` |
+| 网关队列 / 429 口径 | §0 + §2 + §3 + `backend/tests/test_gateway_http.py` + App/Web API 页 |
 | 仅文档 | §0 记「文档维护」 |
 
 ---
-上次结构化更新：2026-08-21 · 下载账本所有权修复、Target 恢复与实时 Agent 429 风险复核（`011cd8d`）
+上次结构化更新：2026-08-23 · 矩阵独立第二遍复验（L0–L6 再过；prefill 仍 ~52s slow）

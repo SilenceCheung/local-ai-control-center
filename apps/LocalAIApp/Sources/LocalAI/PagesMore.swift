@@ -4,6 +4,11 @@ import SwiftUI
 struct AgentsPage: View {
     @EnvironmentObject var store: AppStore
 
+    private var visible: [AgentInfo] { store.agents.filter { $0.notSupportedNatively != true } }
+    private var selected: AgentInfo? {
+        visible.first { $0.id == store.selectedAgentId } ?? visible.first
+    }
+
     var body: some View {
         Form {
             HStack {
@@ -22,6 +27,12 @@ struct AgentsPage: View {
                 .disabled(store.agentTesting)
             }
 
+            Section(L10n.t("agents.shared")) {
+                CopyableRow(label: L10n.t("api.base"), value: store.apiBaseURL, copy: store.copy)
+                CopyableRow(label: L10n.t("api.key"), value: store.apiKey, copy: store.copy)
+                EditableAliasRow(label: L10n.t("api.model"))
+            }
+
             if let test = store.agentTest {
                 Section(L10n.t("agents.test_box")) {
                     if test.ok {
@@ -36,24 +47,50 @@ struct AgentsPage: View {
                 }
             }
 
-            if store.agents.isEmpty {
+            if visible.isEmpty {
                 EmptyState(
                     title: L10n.t("agents.empty.title"),
                     bodyText: L10n.t("agents.empty.body")
                 )
             } else {
-                ForEach(store.agents) { agent in
+                Section(L10n.t("agents.list")) {
+                    Picker(L10n.t("agents.list"), selection: Binding(
+                        get: { selected?.id ?? visible[0].id },
+                        set: { store.selectedAgentId = $0 }
+                    )) {
+                        ForEach(visible) { agent in
+                            Text("\(agent.name) Â· \(statusLabel(agent))").tag(agent.id)
+                        }
+                    }
+                }
+                if let agent = selected {
                     Section(agent.name) {
                         Text(statusLabel(agent))
                             .foregroundStyle(agent.status == "connected" ? Palette.ok : .secondary)
-                        Text(agent.instructions)
+                        Text(guideText(agent))
                             .font(.callout)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
-                        if agent.notSupportedNatively != true {
-                            CopyableRow(label: L10n.t("api.base"), value: agent.config.baseUrl, copy: store.copy)
-                            CopyableRow(label: L10n.t("api.key"), value: agent.config.apiKey, copy: store.copy)
-                            CopyableRow(label: L10n.t("api.model"), value: agent.config.model, copy: store.copy)
+                        verificationRow("install", agent)
+                        verificationRow("config", agent)
+                        verificationRow("connect", agent)
+                        verificationRow("tools", agent)
+                        verificationRow("long_request", agent)
+                        if agent.instructionKeyNote != nil || !(agent.contractNote ?? "").isEmpty {
+                            Text(L10n.t(agent.instructionKeyNote ?? "agent.contract.p1_chat"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        if let req = agent.lastRequestId, !req.isEmpty {
+                            LabeledContent(L10n.t("agents.last_request")) {
+                                Text(req).font(TypeScale.caption.monospaced())
+                            }
+                        }
+                        if let code = agent.lastRejectCode, !code.isEmpty {
+                            LabeledContent(L10n.t("agents.last_reject")) {
+                                Text(code).font(TypeScale.caption.monospaced())
+                            }
                         }
                         if let snippet = agent.configSnippet {
                             LabeledContent(L10n.t("agents.snippet")) {
@@ -71,6 +108,25 @@ struct AgentsPage: View {
         }
         .formStyle(.grouped)
         .task { await store.loadOverviewExtras() }
+    }
+
+    private func guideText(_ a: AgentInfo) -> String {
+        guard let key = a.instructionKey, !key.isEmpty else { return L10n.t("agents.guide.missing") }
+        let template = L10n.t(key)
+        let args = a.instructionArgs ?? [:]
+        return template
+            .replacingOccurrences(of: "{base}", with: args["base"] ?? "")
+            .replacingOccurrences(of: "{key}", with: args["key"] ?? "")
+            .replacingOccurrences(of: "{model}", with: args["model"] ?? "")
+            .replacingOccurrences(of: "{budget}", with: args["budget"] ?? "")
+    }
+
+    private func verificationRow(_ step: String, _ agent: AgentInfo) -> some View {
+        let state = agent.verification?[step] ?? "unknown"
+        return LabeledContent(L10n.t("agents.verify.\(step)")) {
+            Text(L10n.t("agents.verify.state.\(state)"))
+                .foregroundStyle(state == "pass" ? Palette.ok : .secondary)
+        }
     }
 
     private func statusLabel(_ a: AgentInfo) -> String {
@@ -134,7 +190,7 @@ struct MonitoringPage: View {
     private func sparkSummary(_ series: [Double?]) -> String {
         let pts = series.compactMap { $0 }
         guard let first = pts.first, let last = pts.last, pts.count > 1 else { return "" }
-        return ", \(L10n.t("monitor.spark")) \(Formatters.num(first)) → \(Formatters.num(last))"
+        return ", \(L10n.t("monitor.spark")) \(Formatters.num(first)) â†’ \(Formatters.num(last))"
     }
 
     private func sparkline(_ series: [Double?]) -> some View {
@@ -368,14 +424,18 @@ struct SettingsRuntimePane: View {
                         Text("\(v / 1024)K").tag(v)
                     }
                 }
+                Text(L10n.t("settings.context.sub")).font(TypeScale.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 Picker(L10n.t("settings.tokens"), selection: Binding(
                     get: { cfg.runtime.defaultMaxTokens },
                     set: { store.patchSettings(SettingsPatch(runtime: .init(defaultMaxTokens: $0))) }
                 )) {
-                    ForEach([1024, 2048, 4096, 8192, 16384], id: \.self) { v in
+                    ForEach(Array(Set([4096, 8192, 16384, cfg.runtime.defaultMaxTokens])).sorted(), id: \.self) { v in
                         Text("\(v)").tag(v)
                     }
                 }
+                Text(L10n.t("settings.tokens.sub")).font(TypeScale.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 Toggle(L10n.t("settings.thinking"), isOn: Binding(
                     get: { cfg.runtime.enableThinking ?? true },
                     set: { store.patchSettings(SettingsPatch(runtime: .init(enableThinking: $0))) }
@@ -386,22 +446,31 @@ struct SettingsRuntimePane: View {
                     set: { store.patchSettings(SettingsPatch(runtime: .init(autoLoad: $0))) }
                 ))
                 Text(L10n.t("settings.autoload.sub")).font(TypeScale.caption).foregroundStyle(.secondary)
-                Picker(L10n.t("settings.recipe"), selection: Binding(
-                    get: { store.recipes?.active ?? store.config?.recipes?.active ?? "heretic" },
-                    set: { store.activateRecipe($0) }
-                )) {
-                    Text(L10n.t("settings.recipe.heretic")).tag("heretic")
-                    Text(L10n.t("settings.recipe.official")).tag("official_dflash2")
+                if let recipe = store.resolvedRecipeId {
+                    Picker(L10n.t("settings.recipe"), selection: Binding(
+                        get: { recipe },
+                        set: { store.activateRecipe($0) }
+                    )) {
+                        Text(L10n.t("settings.recipe.heretic")).tag("heretic")
+                        Text(L10n.t("settings.recipe.official")).tag("official_dflash2")
+                    }
+                    .disabled(store.isActing)
+                    Text(recipe == "official_dflash2"
+                         ? L10n.t("settings.recipe.official.sub")
+                         : L10n.t("settings.recipe.heretic.sub"))
+                        .font(TypeScale.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    LabeledContent(L10n.t("settings.recipe")) {
+                        Text(store.recipesLoadState == .failed
+                             ? L10n.t("dflash.load_failed")
+                             : L10n.t("settings.recipe.loading"))
+                            .foregroundStyle(.secondary)
+                    }
                 }
-                .disabled(store.isActing)
-                Text((store.recipes?.active ?? "heretic") == "official_dflash2"
-                     ? L10n.t("settings.recipe.official.sub")
-                     : L10n.t("settings.recipe.heretic.sub"))
-                    .font(TypeScale.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
                 if let missing = store.recipes?.missing, !missing.isEmpty {
-                    Text(L10n.t("dflash.missing") + " " + missing.map(\.id).joined(separator: " · "))
+                    Text(L10n.t("dflash.missing") + " " + missing.map(\.id).joined(separator: " Â· "))
                         .font(TypeScale.caption)
                         .foregroundStyle(Palette.warn)
                         .fixedSize(horizontal: false, vertical: true)

@@ -1,0 +1,21 @@
+{
+  "id": "claude_trailing_system",
+  "agent": "claude-code",
+  "dialect": "anthropic_messages",
+  "body": {
+    "model": "Qwen3.8-27B-4bit",
+    "max_tokens": 256,
+    "system": "PRIMARY_SYSTEM",
+    "tools": [
+      {
+        "name": "Read",
+        "description": "read a file",
+        "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}
+      }
+    ],
+    "messages": [
+      {"role": "user", "content": [{"type": "text", "text": "USER_TURN"}]},
+      {"role": "system", "content": "TRAILING_SYSTEM"}
+    ]
+  }
+}

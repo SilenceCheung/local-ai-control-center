@@ -13,6 +13,10 @@ enum RuntimeLife: String, Codable {
     case stopped, starting, running, stopping, error
 }
 
+enum ResourceLoadState: String, Equatable {
+    case idle, loading, loaded, failed
+}
+
 struct Advisory: Codable, Equatable {
     var level: String
     var title: String
@@ -413,7 +417,13 @@ struct GatewayStatsEnvelope: Codable {
         var duplicatesTotal: Int?
         var cancelledTotal: Int?
         var budgetLimitedTotal: Int?
+        var budgetExhaustedTotal: Int?
         var lastQueueWaitMs: Double?
+        var queueTimeoutS: Double?
+        var lastRejectCode: String?
+        var hardCancel: Bool?
+        var metalInterrupt: String?
+        var engineGenerationActive: Bool?
     }
 
     struct InflightRequest: Codable, Identifiable {
@@ -425,9 +435,13 @@ struct GatewayStatsEnvelope: Codable {
         var estimatedInputTokens: Int?
         var toolCount: Int?
         var effectiveMaxTokens: Int?
+        var requestedMaxTokens: Int?
+        var budgetClipped: Bool?
+        var finishClass: String?
         var cacheStatus: String?
         var elapsedMs: Double?
         var deadlineRemainingS: Double?
+        var cancelRequested: Bool?
         var id: String { requestId }
     }
 }
@@ -438,14 +452,23 @@ struct AgentInfo: Codable, Identifiable {
     var status: String
     var protocolName: String?
     var instructions: String
+    var instructionKey: String?
+    var instructionArgs: [String: String]?
+    var verification: [String: String]?
     var configSnippet: String?
     var notSupportedNatively: Bool?
+    var tier: String?
+    var lastRequestId: String?
+    var lastRejectCode: String?
+    var contractNote: String?
+    var instructionKeyNote: String?
     var config: Endpoint
 
     enum CodingKeys: String, CodingKey {
-        case id, name, status, instructions
+        case id, name, status, instructions, instructionKey, instructionArgs, verification
         case protocolName = "protocol"
-        case configSnippet, notSupportedNatively, config
+        case configSnippet, notSupportedNatively, tier, lastRequestId, lastRejectCode
+        case contractNote, instructionKeyNote, config
     }
 
     struct Endpoint: Codable {

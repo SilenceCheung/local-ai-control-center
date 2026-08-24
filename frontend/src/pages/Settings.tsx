@@ -11,7 +11,7 @@ interface ServiceStatus {
 export default function Settings() {
   const { t, pref, setPref } = useI18n();
   const { data: cfg, refresh } = usePoll<AppConfig>(() => api.get("/settings"), 30000);
-  const { data: recipes, refresh: refreshRecipes } = usePoll<RecipesStatus>(() => api.get("/recipes"), 15000);
+  const { data: recipes, refresh: refreshRecipes, loading: recipesLoading } = usePoll<RecipesStatus>(() => api.get("/recipes"), 15000);
   const { data: svc, refresh: refreshSvc } = usePoll<ServiceStatus>(() => api.get("/service/status"), 20000);
   const [err, setErr] = useState<string | null>(null);
   const [restartNeeded, setRestartNeeded] = useState(false);
@@ -106,7 +106,8 @@ export default function Settings() {
             <span className="v">
               <select
                 aria-label={t("settings.recipe")}
-                value={recipes?.active ?? "heretic"}
+                value={recipes?.active ?? ""}
+                disabled={!recipes?.active || recipesLoading}
                 onChange={async (e) => {
                   setErr(null);
                   try {
@@ -119,15 +120,18 @@ export default function Settings() {
                   }
                 }}
               >
+                {!recipes?.active && <option value="">{recipesLoading ? t("settings.recipe.loading") : t("dflash.load_failed")}</option>}
                 <option value="heretic">{t("settings.recipe.heretic")}</option>
                 <option value="official_dflash2">{t("settings.recipe.official")}</option>
               </select>
             </span>
           </div>
           <p style={{ color: "var(--text-3)", fontSize: 11.5, margin: "0 0 8px" }}>
-            {(recipes?.active ?? "heretic") === "official_dflash2"
-              ? t("settings.recipe.official.sub")
-              : t("settings.recipe.heretic.sub")}
+            {!recipes?.active
+              ? (recipesLoading ? t("settings.recipe.loading") : t("dflash.load_failed"))
+              : recipes.active === "official_dflash2"
+                ? t("settings.recipe.official.sub")
+                : t("settings.recipe.heretic.sub")}
           </p>
           {cfg.runtime.target_model && (
             <div className="kv">
@@ -156,11 +160,15 @@ export default function Settings() {
             </span>
           </div>
           <div className="kv">
-            <span className="k">{t("settings.tokens")}</span>
+            <span className="k">{t("settings.tokens")}<small>{t("settings.tokens.sub")}</small></span>
             <span className="v">
               <select value={cfg.runtime.default_max_tokens}
                       onChange={(e) => patch({ runtime: { default_max_tokens: Number(e.target.value) } })}>
-                {[1024, 2048, 4096, 8192, 16384].map((v) => <option key={v} value={v}>{v}</option>)}
+                {[...new Set([4096, 8192, 16384, cfg.runtime.default_max_tokens].filter(
+                  (v): v is number => typeof v === "number" && v > 0,
+                ))].sort((a, b) => a - b).map((v) => (
+                  <option key={v} value={v}>{v}</option>
+                ))}
               </select>
             </span>
           </div>

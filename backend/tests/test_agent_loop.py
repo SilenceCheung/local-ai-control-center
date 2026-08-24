@@ -7,13 +7,14 @@ result — the model must call the tool and use the returned value.
 from __future__ import annotations
 
 import json
+import time
+from collections.abc import Iterator
 
 import httpx
 import pytest
 
 GATEWAY = "http://127.0.0.1:8080"
 SECRET = "TOKEN-ALPHA-7"
-MODEL = "Qwen3.8-27B-Heretic-8bit"
 PROMPT = (
     "You are a tool-using agent. Call lookup_code with name exactly 'alpha'. "
     "After you receive the tool result, reply with only that token."
@@ -28,7 +29,37 @@ def _runtime_up() -> bool:
     return h.get("runtime", {}).get("status") == "running"
 
 
+def _model() -> str:
+    from backend.core.config import load_config
+    alias = str(load_config().get("api", {}).get("alias") or "").strip()
+    return alias or "Qwen3.8-27B-4bit"
+
+
+def _slot_empty(timeout_s: float = 120.0) -> None:
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        try:
+            stats = httpx.get(GATEWAY + "/gateway/stats", timeout=2, trust_env=False).json()
+        except (httpx.HTTPError, ValueError):
+            return
+        sched = stats.get("scheduler") or {}
+        if int(sched.get("active") or 0) == 0 and int(sched.get("waiting") or 0) == 0:
+            return
+        time.sleep(0.25)
+    raise AssertionError("gateway slot was not empty before a live agent test")
+
+
 requires_runtime = pytest.mark.skipif(not _runtime_up(), reason="runtime not running")
+pytestmark = pytest.mark.serial
+
+
+@pytest.fixture(autouse=True)
+def _serial_empty_slot() -> Iterator[None]:
+    if _runtime_up():
+        _slot_empty()
+    yield
+    if _runtime_up():
+        _slot_empty()
 
 CHAT_TOOLS = [{
     "type": "function",
@@ -102,7 +133,7 @@ def test_live_chat_agent_tool_loop():
     messages = [{"role": "user", "content": PROMPT}]
     with _client() as c:
         r1 = c.post(GATEWAY + "/v1/chat/completions", json={
-            "model": MODEL,
+            "model": _model(),
             "messages": messages,
             "tools": CHAT_TOOLS,
             "tool_choice": "auto",
@@ -123,7 +154,7 @@ def test_live_chat_agent_tool_loop():
             "content": result,
         })
         r2 = c.post(GATEWAY + "/v1/chat/completions", json={
-            "model": MODEL,
+            "model": _model(),
             "messages": messages,
             "tools": CHAT_TOOLS,
             "tool_choice": "none",
@@ -143,7 +174,7 @@ def test_live_responses_agent_previous_id_loop():
     """Codex-style Responses: tool call → previous_response_id + output."""
     with _client() as c:
         r1 = c.post(GATEWAY + "/v1/responses", json={
-            "model": MODEL,
+            "model": _model(),
             "stream": False,
             "instructions": "You are a tool-using agent.",
             "input": PROMPT,
@@ -158,7 +189,7 @@ def test_live_responses_agent_previous_id_loop():
         fc = fcs[0]
         result = _run_tool(fc.get("name") or "", fc.get("arguments"))
         r2 = c.post(GATEWAY + "/v1/responses", json={
-            "model": MODEL,
+            "model": _model(),
             "stream": False,
             "previous_response_id": body["id"],
             "input": [{
@@ -184,7 +215,7 @@ def test_live_responses_stream_previous_id_loop():
     """Codex default: stream the first turn so memory must keep tool_calls."""
     with _client() as c:
         with c.stream("POST", GATEWAY + "/v1/responses", json={
-            "model": MODEL,
+            "model": _model(),
             "stream": True,
             "instructions": "You are a tool-using agent.",
             "input": PROMPT,
@@ -199,7 +230,7 @@ def test_live_responses_stream_previous_id_loop():
         fc = fcs[0]
         result = _run_tool(fc.get("name") or "", fc.get("arguments"))
         r2 = c.post(GATEWAY + "/v1/responses", json={
-            "model": MODEL,
+            "model": _model(),
             "stream": False,
             "previous_response_id": body["id"],
             "input": [{
@@ -226,7 +257,7 @@ def test_live_responses_agent_replay_loop():
     """Grok-style Responses: resend function_call + function_call_output together."""
     with _client() as c:
         r1 = c.post(GATEWAY + "/v1/responses", json={
-            "model": MODEL,
+            "model": _model(),
             "stream": False,
             "input": [{"role": "user", "content": [{"type": "input_text", "text": PROMPT}]}],
             "tools": RESP_TOOLS,
@@ -239,7 +270,7 @@ def test_live_responses_agent_replay_loop():
         fc = fcs[0]
         result = _run_tool(fc.get("name") or "", fc.get("arguments"))
         r2 = c.post(GATEWAY + "/v1/responses", json={
-            "model": MODEL,
+            "model": _model(),
             "stream": False,
             "input": [
                 {"role": "user", "content": [{"type": "input_text", "text": PROMPT}]},
@@ -273,7 +304,7 @@ def test_live_anthropic_agent_tool_loop():
     messages = [{"role": "user", "content": [{"type": "text", "text": PROMPT}]}]
     with _client() as c:
         r1 = c.post(GATEWAY + "/v1/messages", json={
-            "model": MODEL,
+            "model": _model(),
             "max_tokens": 256,
             "system": "You are a tool-using agent.",
             "tools": ANTHROPIC_TOOLS,
@@ -293,7 +324,7 @@ def test_live_anthropic_agent_tool_loop():
             "content": result,
         }]})
         r2 = c.post(GATEWAY + "/v1/messages", json={
-            "model": MODEL,
+            "model": _model(),
             "max_tokens": 128,
             "system": "You are a tool-using agent. After the tool result, reply with only the token.",
             "tools": ANTHROPIC_TOOLS,

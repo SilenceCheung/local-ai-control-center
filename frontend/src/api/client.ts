@@ -210,8 +210,17 @@ export interface BenchRun {
 
 export interface AgentInfo {
   id: string; name: string; status: string; protocol: string;
-  instructions: string; config_snippet?: string;
+  instructions: string;
+  instruction_key?: string;
+  instruction_key_note?: string;
+  instruction_args?: Record<string, string | number>;
+  verification?: Record<string, string>;
+  config_snippet?: string;
   not_supported_natively?: boolean;
+  tier?: string;
+  last_request_id?: string | null;
+  last_reject_code?: string | null;
+  contract_note?: string;
   config: { base_url: string; api_key: string; model: string };
 }
 

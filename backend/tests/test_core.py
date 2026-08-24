@@ -21,6 +21,25 @@ def test_default_config_is_localhost_only():
     assert DEFAULT_CONFIG["runtime"]["internal_host"] == "127.0.0.1"
 
 
+def test_agent_output_budget_is_at_least_artifact_when_knob_is_4096():
+    assert cfg_mod.agent_output_budget({
+        "runtime": {"default_max_tokens": 4096},
+    }) == 8192
+    assert cfg_mod.agent_output_budget({
+        "runtime": {"default_max_tokens": 16384},
+    }) == 16384
+    assert cfg_mod.agent_output_budget({
+        "runtime": {"default_max_tokens": 2048},
+    }) == 2048
+
+
+def test_agent_output_budget_env_override(monkeypatch):
+    monkeypatch.setenv("LOCALAI_ARTIFACT_MAX_TOKENS", "10000")
+    assert cfg_mod.agent_output_budget({
+        "runtime": {"default_max_tokens": 4096},
+    }) == 10000
+
+
 def test_config_roundtrip(tmp_path, monkeypatch):
     monkeypatch.setattr(cfg_mod, "CONFIG_PATH", tmp_path / "config.yaml")
     cfg = cfg_mod.load_config()

@@ -1,0 +1,21 @@
+{
+  "id": "grok_aux_shape",
+  "agent": "grok",
+  "dialect": "responses",
+  "auxiliary": {
+    "model": "Qwen3.8-27B-4bit",
+    "max_output_tokens": 80,
+    "input": "AUX_TITLE",
+    "tools": []
+  },
+  "main": {
+    "model": "Qwen3.8-27B-4bit",
+    "max_output_tokens": 4096,
+    "input": [{"role": "user", "content": [{"type": "input_text", "text": "MAIN_TURN"}]}],
+    "tools": [
+      {"type": "function", "name": "read_file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}},
+      {"type": "function", "name": "edit_file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "old": {"type": "string"}, "new": {"type": "string"}}}},
+      {"type": "function", "name": "run_shell", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}}
+    ]
+  }
+}

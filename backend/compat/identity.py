@@ -12,7 +12,7 @@ AGENT_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("opencode", re.compile(r"opencode", re.I)),
     ("cline", re.compile(r"cline", re.I)),
     ("roo-code", re.compile(r"roo", re.I)),
-    ("claude-code", re.compile(r"claude", re.I)),
+    ("claude-code", re.compile(r"claude|\bccb\b", re.I)),
     ("openai-sdk", re.compile(r"openai", re.I)),
 ]
 

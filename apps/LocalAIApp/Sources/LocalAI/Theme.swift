@@ -180,6 +180,7 @@ struct ErrorBanner: View {
     var title: String
     var detail: String?
     var retry: (() -> Void)?
+    var dismiss: (() -> Void)?
     var body: some View {
         VStack(alignment: .leading, spacing: Space.sm) {
             HStack(alignment: .top) {
@@ -193,6 +194,14 @@ struct ErrorBanner: View {
                 Spacer(minLength: Space.md)
                 if let retry {
                     Button(L10n.t("common.retry"), action: retry)
+                }
+                if let dismiss {
+                    Button(action: dismiss) {
+                        Image(systemName: "xmark")
+                    }
+                    .buttonStyle(.borderless)
+                    .help(L10n.t("common.dismiss"))
+                    .accessibilityLabel(L10n.t("common.dismiss"))
                 }
             }
             if let detail, !detail.isEmpty {
@@ -363,10 +372,10 @@ struct CodeBlock: View {
 
 enum AppInfo {
     static var version: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.4.0"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.5.1"
     }
     static var build: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "20"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "23"
     }
     static var versionLine: String { "\(version) (\(build))" }
 }

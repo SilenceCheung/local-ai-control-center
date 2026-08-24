@@ -21,6 +21,7 @@ DATA_DIR = PROJECT_ROOT / "data"
 LOGS_DIR = PROJECT_ROOT / "logs"
 STATE_PATH = DATA_DIR / "runtime_state.json"
 GATEWAY_STATS_PATH = DATA_DIR / "gateway_stats.json"
+RESPONSE_MEMORY_PATH = DATA_DIR / "response_memory.json"
 DOWNLOADS_PATH = DATA_DIR / "downloads.json"
 DB_PATH = DATA_DIR / "lacc.db"
 
@@ -153,6 +154,33 @@ def update_config(patch: dict[str, Any]) -> dict[str, Any]:
         merged = sync_active_from_runtime(merged)
     save_config(merged)
     return merged
+
+
+def agent_output_budget(cfg: dict[str, Any] | None = None) -> int:
+    """Per-turn output cap agents should request (Claude env + artifact ceiling).
+
+    Settings ``runtime.default_max_tokens`` is the single product knob. Ordinary
+    turns still default to 4096 unless this value is smaller. Create-file
+    artifact is at least 8192 when the knob is 4096+, matching the recommended
+    ``CLAUDE_CODE_MAX_OUTPUT_TOKENS=8192``. Env ``LOCALAI_ARTIFACT_MAX_TOKENS``
+    overrides the ceiling.
+    """
+    override = os.environ.get("LOCALAI_ARTIFACT_MAX_TOKENS")
+    blob = cfg if isinstance(cfg, dict) else load_config()
+    raw = (blob.get("runtime") or {}).get("default_max_tokens")
+    try:
+        knob = int(raw) if raw is not None else 4096
+    except (TypeError, ValueError):
+        knob = 4096
+    knob = max(1024, min(knob, 16384))
+    if override:
+        try:
+            return max(128, min(int(override), 16384))
+        except ValueError:
+            pass
+    if knob >= 4096:
+        return max(knob, 8192)
+    return knob
 
 
 def expand_model_dirs(cfg: dict[str, Any]) -> list[Path]:

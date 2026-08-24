@@ -10,6 +10,70 @@ struct OverviewPage: View {
             if let adv = store.runtime.advisory { AdvisoryBanner(advisory: adv) }
             if let mem = store.memoryAdvisory { AdvisoryBanner(advisory: mem) }
 
+            Section(L10n.t("overview.readiness")) {
+                LabeledContent(L10n.t("overview.ready.label")) {
+                    Text(store.productionReady ? L10n.t("overview.ready.yes") : L10n.t("overview.ready.no"))
+                        .foregroundStyle(store.productionReady ? Palette.ok : Palette.warn)
+                }
+                LabeledContent(L10n.t("overview.ready.mode")) {
+                    Text(store.health == nil
+                         ? L10n.t("emdash")
+                         : (store.runtime.mode == .fast
+                            ? L10n.t("overview.dflash.on")
+                            : L10n.t("overview.dflash.off")))
+                }
+                LabeledContent(L10n.t("overview.model")) {
+                    Text(store.runtime.targetModel ?? L10n.t("overview.no_target"))
+                        .textSelection(.enabled)
+                }
+                LabeledContent(L10n.t("overview.ready.agents")) {
+                    let n = store.agents.filter { $0.status == "connected" }.count
+                    Text(n > 0 ? L10n.t("overview.ready.agents.yes") : L10n.t("overview.ready.agents.no"))
+                }
+            }
+
+            Section(L10n.t("overview.actions")) {
+                HStack {
+                    if store.running {
+                        Button(L10n.t("menu.stop")) { store.stopRuntime() }
+                            .disabled(store.isActing)
+                    } else {
+                        Button(L10n.t("menu.start")) { store.startRuntime() }
+                            .disabled(store.isActing || !store.backendReachable)
+                    }
+                    Button(L10n.t("overview.copy_api")) { store.copy(store.apiBaseURL) }
+                    if let inflight = store.gateway?.stats?.inflightRequests?.first {
+                        Button(L10n.t("api.cancel"), role: .destructive) {
+                            store.cancelGatewayRequest(inflight.requestId)
+                        }
+                        .disabled(store.isActing)
+                    }
+                }
+                if let inflight = store.gateway?.stats?.inflightRequests?.first {
+                    Text(inflight.cancelRequested == true
+                         ? L10n.t("api.cancel.pending")
+                         : L10n.t("api.cancel.hint"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let requested = inflight.requestedMaxTokens,
+                       let effective = inflight.effectiveMaxTokens,
+                       inflight.budgetClipped == true || requested != effective {
+                        Text(String(format: L10n.t("api.inflight.budget"), requested, effective, store.config?.runtime.defaultMaxTokens ?? 0))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            if !store.productionBlockers.isEmpty {
+                Section(L10n.t("overview.blockers")) {
+                    ForEach(store.productionBlockers, id: \.self) { row in
+                        Text(row).foregroundStyle(Palette.warn)
+                    }
+                }
+            }
+
             Section(L10n.t("overview.runtime")) {
                 StatusLine(life: store.runtime.status, healthy: store.runtime.httpHealthy)
                 LabeledContent(L10n.t("overview.model")) {

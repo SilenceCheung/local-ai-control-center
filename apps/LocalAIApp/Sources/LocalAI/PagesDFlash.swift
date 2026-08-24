@@ -12,15 +12,28 @@ struct DFlashPage: View {
             if let adv = store.dflash?.advisory { AdvisoryBanner(advisory: adv) }
 
             Section(L10n.t("dflash.recipe.section")) {
-                Picker(L10n.t("dflash.recipe.picker"), selection: Binding(
-                    get: { store.dflash?.recipeId ?? store.recipes?.active ?? "heretic" },
-                    set: { store.activateRecipe($0) }
-                )) {
-                    Text(L10n.t("dflash.recipe.heretic")).tag("heretic")
-                    Text(L10n.t("dflash.recipe.official")).tag("official_dflash2")
+                if let recipe = store.resolvedRecipeId {
+                    Picker(L10n.t("dflash.recipe.picker"), selection: Binding(
+                        get: { recipe },
+                        set: { store.activateRecipe($0) }
+                    )) {
+                        Text(L10n.t("dflash.recipe.heretic")).tag("heretic")
+                        Text(L10n.t("dflash.recipe.official")).tag("official_dflash2")
+                    }
+                    .pickerStyle(.segmented)
+                    .disabled(store.isActing)
+                } else if store.dflashLoadState == .failed {
+                    Text(L10n.t("dflash.load_failed"))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    HStack(spacing: Space.sm) {
+                        ProgressView().controlSize(.small)
+                        Text(L10n.t("dflash.loading")).foregroundStyle(.secondary)
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel(L10n.t("dflash.loading"))
                 }
-                .pickerStyle(.segmented)
-                .disabled(store.isActing)
 
                 if let sync = store.dflash?.configuration {
                     HStack(spacing: Space.sm) {
@@ -98,11 +111,20 @@ struct DFlashPage: View {
             Section(store.dflash?.configuration?.restartRequired == true
                     ? L10n.t("dflash.config.next")
                     : L10n.t("dflash.config")) {
-                Toggle(L10n.t("dflash.enabled"), isOn: Binding(
-                    get: { store.dflash?.mode == .fast },
-                    set: { store.updateDFlash(DFlashPatch(enabled: $0)) }
-                ))
-                .disabled(store.isActing)
+                if store.dflashSnapshotReady {
+                    Toggle(L10n.t("dflash.enabled"), isOn: Binding(
+                        get: { store.dflash?.mode == .fast },
+                        set: { store.updateDFlash(DFlashPatch(enabled: $0)) }
+                    ))
+                    .disabled(store.isActing)
+                } else {
+                    LabeledContent(L10n.t("dflash.enabled")) {
+                        Text(store.dflashLoadState == .failed
+                             ? L10n.t("dflash.load_failed")
+                             : L10n.t("dflash.loading"))
+                            .foregroundStyle(.secondary)
+                    }
+                }
                 Picker(L10n.t("dflash.draft"), selection: Binding(
                     get: { store.dflash?.draftModel ?? "" },
                     set: { store.updateDFlash(DFlashPatch(draftModel: $0)) }
@@ -311,6 +333,14 @@ struct APIPage: View {
                     LabeledContent(L10n.t("api.queue")) {
                         Text("\(scheduler.waiting ?? 0) / \(scheduler.maxQueue ?? 0)")
                     }
+                    LabeledContent(L10n.t("api.reject.last")) {
+                        Text(scheduler.lastRejectCode.map(store.queueRejectLabel) ?? L10n.t("emdash"))
+                    }
+                    if let total = s?.requestsTotal, total > 0, let errors = s?.errorsTotal {
+                        LabeledContent(L10n.t("api.error_rate")) {
+                            Text(String(format: "%.1f%%", Double(errors) * 100 / Double(total)))
+                        }
+                    }
                     LabeledContent(L10n.t("api.admission")) {
                         Text(String(
                             format: L10n.t("api.admission.value"),
@@ -341,12 +371,22 @@ struct APIPage: View {
                                 ))
                                 .font(TypeScale.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
+                                if let requested = request.requestedMaxTokens,
+                                   let effective = request.effectiveMaxTokens,
+                                   request.budgetClipped == true || requested != effective {
+                                    Text(String(format: L10n.t("api.inflight.budget"), requested, effective, store.config?.runtime.defaultMaxTokens ?? 0))
+                                        .font(TypeScale.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
                             }
                             Spacer()
                             Button(L10n.t("api.cancel"), role: .destructive) {
                                 store.cancelGatewayRequest(request.requestId)
                             }
                             .disabled(store.isActing)
+                            .help(request.cancelRequested == true
+                                  ? L10n.t("api.cancel.pending")
+                                  : L10n.t("api.cancel.hint"))
                         }
                     }
                 }

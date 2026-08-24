@@ -32,7 +32,7 @@ DFlash2 不是替换 Qwen3.8 的另一个聊天模型。Draft 会并行提出一
 | 18,053-token 首次前缀 | 32.36 s prefill | 从未出现过的 20K 级前缀仍然昂贵，DFlash 不会消除冷 prefill |
 | 相同前缀热请求 | 0.198–0.205 s prefill | 恢复约 18K token 后，稳定 system prompt / tool schema 的收益非常明显 |
 
-这些数字是 2026-08-21 P0–P2 加固前的真实能力快照，用于说明性能边界，**不是发布 SLO**。当前 Target 已恢复完整，但新版实时 Agent 回归仍出现 `429 local_queue_full`；必须继续按 [`docs/P0-P2-PRODUCTION-READINESS.md`](docs/P0-P2-PRODUCTION-READINESS.md) 完成冷/热前缀、工具循环、取消、并发和两小时 soak，不能仅凭模型已加载宣称生产验收通过。完整历史证据见 [`docs/PRODUCTION-AGENT-VALIDATION.md`](docs/PRODUCTION-AGENT-VALIDATION.md)。
+这些数字是 2026-08-21 P0–P2 加固前的真实能力快照，用于说明性能边界，**不是发布 SLO**。v0.5.1-agent 已拆 429 口径（`local_queue_full` / `local_queue_timeout` / `duplicate_inflight`），排队超时默认 300s。生产力签字只认 [`docs/AGENT-PRODUCTIVITY-EVIDENCE.md`](docs/AGENT-PRODUCTIVITY-EVIDENCE.md)（2026-08-23 真机 **signed_through=L5**，四家 P0 yard 4/4；硬 Metal 取消未宣称）。旧 soak 与 08-21 三客户端报告不作生产签名。见 [`docs/AGENT-CONTRACTS.md`](docs/AGENT-CONTRACTS.md) 与 [`docs/P0-P2-PRODUCTION-READINESS.md`](docs/P0-P2-PRODUCTION-READINESS.md)。
 
 ## Architecture
 
@@ -82,7 +82,8 @@ bash scripts/install.sh          # venv + 依赖 + 前端构建 + CLI + 可选 l
 |---|---|---|---|
 | 启动全部 | Popover → Start | Overview → Start | `local-ai start` |
 | 停止模型 | Popover → Stop | Overview → Stop | `local-ai stop` |
-| 重启 | Popover → Restart | Overview → Restart | `local-ai restart` |
+| 重启 Runtime | Popover → Restart | Overview → Restart | `local-ai restart`（会动 18080） |
+| 只重启网关 | — | — | `local-ai restart-gateway` / `bash scripts/restart_gateway.sh`（8080 only） |
 | 状态 | 菜单栏状态灯 | Overview | `local-ai status` |
 | 快速基准 | Console → Benchmark | Benchmark 页 | `local-ai benchmark` |
 | 日志 | Console → Logs | Logs 页 | `local-ai logs` |
@@ -107,7 +108,7 @@ open "dist/Local AI.app"           # 或 local-ai app
 |---|---|
 | 产物 | `dist/Local AI.app`（`dist/` 不入库） |
 | Bundle ID | `com.localai.controlcenter.app` |
-| 版本 | App 0.4.0 · 控制面 0.4.0（Agent 协议网关） |
+| 版本 | App `dist/Local AI.app` 0.5.1 (23) · 控制面 0.5.1-agent（ad-hoc 不可发行） |
 | 最低系统 | macOS 15+ |
 | 语言 | 英语 / 简体中文。默认跟随系统（macOS 或浏览器为中文即中文）；Settings、Web 侧栏可覆盖（菜单栏 Popover 不再放语言选择） |
 | 签名 | 开发包可 ad-hoc；生产包必须 `RELEASE_BUILD=1`，并通过 Developer ID、公证、staple 与 `scripts/release_check.sh` |
@@ -166,7 +167,7 @@ Model    : Qwen3.8-27B-4bit   # 总览 / API 页可改；旧名 qwen3.8-27b-loca
 - **Cursor**：Settings → Models → Override OpenAI Base URL（部分云端功能不适用本地端点）。
 - **Codex CLI**：`~/.codex/config.toml` 加 `model_providers.local`。Codex 默认 Responses，网关会译成 Chat Completions。
 - **Cline / Roo Code**：选 "OpenAI Compatible" Provider 填三项即可。
-- **Claude Code / CodeG**：`ANTHROPIC_BASE_URL=http://127.0.0.1:8080`（不要加 `/v1`，也不要末尾 `/`），`ANTHROPIC_API_KEY=local`（或 `ANTHROPIC_AUTH_TOKEN=local`）。网关提供 `/v1/messages`，并兼容 CLI 把 `?beta=true` 写进路径、以及 `/v1/messages/count_tokens`。模型选当前 alias（如 `Qwen3.8-27B-4bit`）或 `sonnet`。CodeG 会并行打两路流式请求，且会在 user 消息后再跟一段 system；网关会排队并合并 system，否则 dflash 会 404（Claude 显示成 503 重试）。
+- **Claude Code / CodeG**：`ANTHROPIC_BASE_URL=http://127.0.0.1:8080`（不要加 `/v1`，也不要末尾 `/`），`ANTHROPIC_API_KEY=local`（或 `ANTHROPIC_AUTH_TOKEN=local`），以及 **`CLAUDE_CODE_MAX_OUTPUT_TOKENS=8192`**。不要设 64000——那是 Claude 自己的输出帽，不是 App「最大上下文」。网关提供 `/v1/messages`，并兼容 CLI 把 `?beta=true` 写进路径、以及 `/v1/messages/count_tokens`。模型选当前 alias（如 `Qwen3.8-27B-4bit`）或 `sonnet`。CodeG 会并行打两路流式请求，且会在 user 消息后再跟一段 system；网关会排队并合并 system，否则 dflash 会 404（Claude 显示成 503 重试）。
 
 Tool Calling 已真实验证：模型输出标准 `tool_calls` + 合法 JSON 参数 + `finish_reason: "tool_calls"`（Benchmark → Tool Calling Probe 可随时复测）。
 

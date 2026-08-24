@@ -1,11 +1,26 @@
 """Protocol adapter contracts — no live 27B runtime."""
 
+import json
+
 from backend.compat.anthropic import AnthropicStreamMapper, chat_to_messages, messages_to_chat
 from backend.compat.identity import detect_agent
 from backend.compat.responses import chat_to_responses, responses_to_chat
 from backend.compat.sanitize import sanitize_chat_body
 from backend.compat.store import ResponseMemory
 from backend.compat.stream import ResponsesStreamMapper, map_chat_sse_chunk_to_responses
+
+
+def test_developer_role_becomes_system():
+    body = sanitize_chat_body({
+        "messages": [
+            {"role": "developer", "content": "Codex rules"},
+            {"role": "user", "content": "hi"},
+        ]
+    })
+    roles = [m["role"] for m in body["messages"]]
+    assert roles[0] == "system"
+    assert "Codex rules" in body["messages"][0]["content"]
+    assert "developer" not in roles
 
 
 def test_trailing_system_message_moves_to_front():
@@ -108,6 +123,17 @@ def test_previous_response_id_prepends_cached_turn():
     roles = [m["role"] for m in chat["messages"]]
     assert roles[:3] == ["user", "assistant", "user"]
     assert chat["messages"][-1]["content"] == "second"
+
+
+def test_response_memory_survives_reload(tmp_path):
+    path = tmp_path / "response_memory.json"
+    first = ResponseMemory(path=path)
+    first.put("resp_disk", {"messages": [{"role": "user", "content": "keep"}]})
+    assert path.is_file()
+    second = ResponseMemory(path=path)
+    row = second.get("resp_disk")
+    assert row is not None
+    assert row["messages"][0]["content"] == "keep"
 
 
 def test_function_call_output_becomes_tool_message():
@@ -279,11 +305,32 @@ def test_anthropic_non_stream_length_maps_to_max_tokens():
     assert out["stop_reason"] == "max_tokens"
 
 
+def test_anthropic_clipped_length_is_end_turn_not_client_64k():
+    out = chat_to_messages({
+        "model": "local",
+        "choices": [{
+            "finish_reason": "length",
+            "message": {"role": "assistant", "content": "partial"},
+        }],
+        "usage": {"prompt_tokens": 5, "completion_tokens": 9},
+    }, budget_clipped=True)
+    assert out["stop_reason"] == "end_turn"
+
+
+def test_anthropic_stream_clipped_length_is_end_turn():
+    mapper = AnthropicStreamMapper(model="local", input_tokens=10, budget_clipped=True)
+    mapper.feed({"choices": [{"delta": {"content": "hi"}, "finish_reason": "length"}]})
+    closed = b"".join(mapper.feed("[DONE]")).decode()
+    assert '"stop_reason":"end_turn"' in closed
+    assert "max_tokens" not in closed
+
+
 def test_detect_grok_user_agent():
     assert detect_agent(user_agent="Grok/1.0") == "grok"
     assert detect_agent(user_agent="cursor-agent") == "cursor"
     assert detect_agent(user_agent="codex-cli") == "codex"
     assert detect_agent(user_agent="claude-cli/1.0") == "claude-code"
+    assert detect_agent(user_agent="ccb/2.1.232") == "claude-code"
     assert detect_agent(user_agent="", extra=["2023-06-01"]) == "claude-code"
 
 
@@ -291,5 +338,64 @@ def test_agent_catalog_lists_grok_and_native_claude():
     from backend.integrations.agents import agent_catalog
     rows = {a["id"]: a for a in agent_catalog()}
     assert "grok" in rows
+    assert rows["claude-code"]["instruction_key"] == "agent.guide.claude_code"
+    assert "CLAUDE_CODE_MAX_OUTPUT_TOKENS=" in (rows["claude-code"].get("config_snippet") or "")
+    assert 1024 <= int(rows["claude-code"]["instruction_args"]["budget"]) <= 16384
     assert rows["claude-code"].get("not_supported_natively") is not True
     assert "/v1" not in rows["claude-code"]["config"]["base_url"] or rows["claude-code"]["config"]["base_url"].endswith(":8080")
+    assert rows["claude-code"]["verification"]["tools"] in {"evidence", "absent"}
+    assert rows["claude-code"]["verification"]["long_request"] in {"evidence", "absent"}
+    assert rows["cursor"]["tier"] == "p1"
+    assert rows["codex"]["tier"] == "p0"
+
+
+def test_corpus_claude_trailing_system_shape():
+    from pathlib import Path
+    fixture = Path(__file__).parent / "fixtures/agent_corpus/claude_trailing_system.json"
+    body = json.loads(fixture.read_text())["body"]
+    chat = messages_to_chat(body)
+    roles = [m["role"] for m in chat["messages"]]
+    assert roles[0] == "system"
+    assert roles.count("system") == 1
+    assert "PRIMARY_SYSTEM" in chat["messages"][0]["content"]
+    assert "TRAILING_SYSTEM" in chat["messages"][0]["content"]
+    assert chat["tools"][0]["function"]["name"] == "Read"
+
+
+def test_corpus_codex_previous_response_keeps_tool_call():
+    from pathlib import Path
+    fixture = json.loads(
+        (Path(__file__).parent / "fixtures/agent_corpus/codex_previous_response.json").read_text()
+    )
+    store = ResponseMemory()
+    store.put(fixture["cached_id"], {"messages": fixture["cached_messages"]})
+    chat = responses_to_chat(fixture["second"], store=store)
+    roles = [m["role"] for m in chat["messages"]]
+    assert "tool" in roles
+    assert chat["messages"][-1]["content"] == "TOOL_OUTPUT"
+    assert chat["messages"][-2]["tool_calls"][0]["id"] == "call_corpus"
+
+
+def test_corpus_grok_aux_is_small_and_main_has_tools():
+    from pathlib import Path
+    fixture = json.loads(
+        (Path(__file__).parent / "fixtures/agent_corpus/grok_aux_shape.json").read_text()
+    )
+    aux = responses_to_chat(fixture["auxiliary"])
+    main = responses_to_chat(fixture["main"])
+    assert aux["max_tokens"] <= 100
+    assert not aux.get("tools")
+    assert main["max_tokens"] == 4096
+    assert len(main["tools"]) >= 3
+
+
+def test_corpus_opencode_stream_tools_stay_chat():
+    from pathlib import Path
+    from backend.compat.sanitize import sanitize_chat_body
+    fixture = json.loads(
+        (Path(__file__).parent / "fixtures/agent_corpus/opencode_stream_tools.json").read_text()
+    )
+    chat = sanitize_chat_body(fixture["body"])
+    assert chat["stream"] is True
+    assert chat["tools"][0]["function"]["name"] == "read_file"
+    assert chat["tool_choice"] == "auto"

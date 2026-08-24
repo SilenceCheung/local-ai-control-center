@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import asyncio
+import time
+from collections.abc import Iterator
 from typing import Any, AsyncIterator
 
 import pytest
@@ -119,6 +121,16 @@ SSE_TOOL = (
 @pytest.fixture
 def captured() -> dict[str, Any]:
     return {"chat": None}
+
+
+@pytest.fixture(autouse=True)
+def _reset_engine_lock() -> Iterator[None]:
+    gw._chat_lock = asyncio.Lock()
+    yield
+    gw._chat_lock = asyncio.Lock()
+    gw._inflight.clear()
+    gw.stats["scheduler"]["active"] = 0
+    gw.stats["scheduler"]["waiting"] = 0
 
 
 @pytest.fixture
@@ -582,6 +594,7 @@ def test_duplicate_anthropic_request_is_not_queued(monkeypatch: pytest.MonkeyPat
 
     statuses = asyncio.run(_run())
     assert sorted(statuses) == [200, 409]
+    assert gw.stats["scheduler"]["last_reject_code"] == "duplicate_inflight"
 
 
 def test_nonstream_request_can_be_cancelled_by_request_id(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -608,9 +621,350 @@ def test_nonstream_request_can_be_cancelled_by_request_id(monkeypatch: pytest.Mo
             active = next(row for row in gw._inflight.values() if row.get("status") == "running")
             cancelled = await ac.post(f"/gateway/requests/{active['request_id']}/cancel")
             assert cancelled.status_code == 200
+            body = cancelled.json()
+            assert body["ok"] is True
+            assert body["hard_cancel"] is False
+            assert body["metal_interrupt"] == "absent"
             result = await asyncio.wait_for(pending, timeout=1)
             assert result.status_code == 409
             assert result.json()["error"]["code"] == "request_cancelled"
 
     asyncio.run(_run())
     assert not gw._chat_lock.locked()
+
+
+def test_queue_full_and_timeout_use_distinct_codes(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(gw, "_runtime_ready", lambda: None)
+    monkeypatch.setattr(gw, "_resolve_model_name", lambda requested: "served-model")
+    monkeypatch.setattr(gw, "MAX_QUEUE", 1)
+    monkeypatch.setattr(gw, "QUEUE_TIMEOUT_S", 0.35)
+    monkeypatch.setattr(gw, "_queue_wait_budget_s", lambda: 0.35)
+    entered = asyncio.Event()
+    release_hold = asyncio.Event()
+
+    async def hanging(chat: dict[str, Any]) -> FakeUpstream:
+        entered.set()
+        await release_hold.wait()
+        return FakeUpstream(payload=TEXT_PAYLOAD)
+
+    monkeypatch.setattr(gw, "_upstream_chat", hanging)
+
+    async def _run() -> None:
+        import httpx
+        gw._chat_lock = asyncio.Lock()
+        transport = httpx.ASGITransport(app=gw.app)
+        payload = {
+            "model": "local", "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hold"}],
+        }
+        async with httpx.AsyncClient(transport=transport, base_url="http://gw") as ac:
+            first = asyncio.create_task(ac.post("/v1/messages", json=payload))
+            await asyncio.wait_for(entered.wait(), timeout=1)
+            waiter = asyncio.create_task(ac.post("/v1/messages", json={
+                **payload, "messages": [{"role": "user", "content": "wait"}],
+            }))
+            await asyncio.sleep(0.05)
+            full = await ac.post("/v1/messages", json={
+                **payload, "messages": [{"role": "user", "content": "overflow"}],
+            })
+            assert full.status_code == 429, full.text
+            assert full.json()["type"] == "error"
+            assert full.json()["error"]["code"] == "local_queue_full"
+            assert full.json()["error"]["reason"] == "concurrency_limit"
+            assert "not a missing model" in full.json()["error"]["message"]
+            assert full.headers.get("x-localai-queue-reason") == "local_queue_full"
+            assert gw.stats["scheduler"]["last_reject_code"] == "local_queue_full"
+
+            timed = await asyncio.wait_for(waiter, timeout=2)
+            assert timed.status_code == 429, timed.text
+            assert timed.json()["error"]["code"] == "local_queue_timeout"
+            assert timed.json()["error"]["reason"] == "wait_timeout"
+            assert gw.stats["scheduler"]["last_reject_code"] == "local_queue_timeout"
+
+            release_hold.set()
+            held = await first
+            assert held.status_code == 200, held.text
+
+    asyncio.run(_run())
+    assert not gw._chat_lock.locked()
+    assert gw.stats["scheduler"]["active"] == 0
+    assert gw.stats["scheduler"]["waiting"] == 0
+
+
+def test_queue_wait_budget_inherits_occupant_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(gw, "QUEUE_TIMEOUT_S", 5.0)
+    gw._inflight.clear()
+    assert gw._queue_wait_budget_s() == 5.0
+    gw._inflight["occ"] = {"status": "running", "deadline_at": time.time() + 40}
+    assert gw._queue_wait_budget_s() >= 40
+    gw._inflight.clear()
+
+
+def test_twenty_serial_turns_never_429(client: TestClient) -> None:
+    for i in range(20):
+        r = client.post("/v1/messages", json={
+            "model": "local",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": f"turn {i}"}],
+        })
+        assert r.status_code == 200, r.text
+        assert r.json()["type"] == "message"
+    assert gw.stats["scheduler"]["active"] == 0
+    assert gw.stats["scheduler"]["waiting"] == 0
+    assert not gw._chat_lock.locked()
+
+
+def test_queued_cancel_does_not_run_after_occupant_releases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A waiter cancelled in queue must not start the engine when the slot frees."""
+    monkeypatch.setattr(gw, "_runtime_ready", lambda: None)
+    monkeypatch.setattr(gw, "_resolve_model_name", lambda requested: "served-model")
+    occupant_in = asyncio.Event()
+    release_hold = asyncio.Event()
+    ran: list[str] = []
+
+    async def hanging(chat: dict[str, Any]) -> FakeUpstream:
+        content = ((chat.get("messages") or [{}])[0] or {}).get("content")
+        ran.append(str(content))
+        occupant_in.set()
+        await release_hold.wait()
+        return FakeUpstream(payload=TEXT_PAYLOAD)
+
+    monkeypatch.setattr(gw, "_upstream_chat", hanging)
+
+    async def _run() -> None:
+        import httpx
+        gw._chat_lock = asyncio.Lock()
+        transport = httpx.ASGITransport(app=gw.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://gw") as ac:
+            first = asyncio.create_task(ac.post("/v1/chat/completions", json={
+                "model": "local", "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hold-slot"}],
+            }))
+            await asyncio.wait_for(occupant_in.wait(), timeout=1)
+            waiter = asyncio.create_task(ac.post("/v1/chat/completions", json={
+                "model": "local", "max_tokens": 8,
+                "messages": [{"role": "user", "content": "i-am-waiter"}],
+            }))
+            await asyncio.sleep(0.05)
+            queued = next(row for row in gw._inflight.values() if row.get("status") == "queued")
+            cancelled = await ac.post(f"/gateway/requests/{queued['request_id']}/cancel")
+            assert cancelled.status_code == 200
+            release_hold.set()
+            held = await first
+            waited = await asyncio.wait_for(waiter, timeout=2)
+            assert held.status_code == 200, held.text
+            assert waited.status_code == 409, waited.text
+            assert waited.json()["error"]["code"] == "request_cancelled"
+
+    asyncio.run(_run())
+    assert ran == ["hold-slot"]
+    assert not gw._chat_lock.locked()
+    assert gw.stats["scheduler"]["active"] == 0
+    assert gw.stats["scheduler"]["waiting"] == 0
+
+
+def test_cancelled_and_completed_paths_release_the_engine_slot(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cancel (client gone) and a finished stream both drop active/waiting to 0."""
+    monkeypatch.setattr(gw, "_runtime_ready", lambda: None)
+    monkeypatch.setattr(gw, "_resolve_model_name", lambda requested: "served-model")
+    entered = asyncio.Event()
+
+    async def hanging(chat: dict[str, Any]) -> FakeUpstream:
+        entered.set()
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    monkeypatch.setattr(gw, "_upstream_chat", hanging)
+
+    async def _run() -> None:
+        import httpx
+        gw._chat_lock = asyncio.Lock()
+        transport = httpx.ASGITransport(app=gw.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://gw") as ac:
+            pending = asyncio.create_task(ac.post("/v1/messages", json={
+                "model": "local", "max_tokens": 16,
+                "messages": [{"role": "user", "content": "cancel me"}],
+            }))
+            await asyncio.wait_for(entered.wait(), timeout=1)
+            active = next(row for row in gw._inflight.values() if row.get("status") == "running")
+            await ac.post(f"/gateway/requests/{active['request_id']}/cancel")
+            result = await asyncio.wait_for(pending, timeout=1)
+            assert result.status_code == 409
+            assert result.json()["error"]["code"] == "request_cancelled"
+
+    asyncio.run(_run())
+    assert not gw._chat_lock.locked()
+    assert gw.stats["scheduler"]["active"] == 0
+    assert gw.stats["scheduler"]["waiting"] == 0
+
+
+def test_queue_error_envelope_is_anthropic_only_for_claude() -> None:
+    exc = gw.AdmissionRejected("queue full", code="local_queue_full")
+    claude = gw._queue_error(exc, {"dialect": "anthropic_messages"})
+    chat = gw._queue_error(exc, {"dialect": "chat_completions"})
+    assert claude.status_code == 429
+    assert claude.body
+    claude_body = json.loads(claude.body)
+    chat_body = json.loads(chat.body)
+    assert claude_body["type"] == "error"
+    assert "not a missing model" in claude_body["error"]["message"]
+    assert "type" not in chat_body
+    assert chat_body["error"]["code"] == "local_queue_full"
+
+
+def test_budget_clip_injects_system_notice(client: TestClient, captured: dict[str, Any]) -> None:
+    r = client.post("/v1/chat/completions", json={
+        "model": "local",
+        "messages": [{"role": "user", "content": "Reply with exactly: ok"}],
+        "max_tokens": 32000,
+    })
+    assert r.status_code == 200, r.text
+    chat = captured["chat"]
+    assert chat["max_tokens"] == 4096
+    assert chat["messages"][0]["role"] == "system"
+    assert gw.BUDGET_NOTICE_MARK in chat["messages"][0]["content"]
+    assert "4096" in chat["messages"][0]["content"]
+    assert "32000" in chat["messages"][0]["content"]
+    assert r.headers["x-localai-budget-clipped"] == "true"
+    assert r.headers["x-localai-max-tokens"] == "4096"
+    assert r.headers["x-localai-requested-max-tokens"] == "32000"
+    assert r.headers["x-localai-profile"] == "production"
+    trace = gw.stats["recent_requests"][-1]
+    assert trace["budget_clipped"] is True
+    assert trace["profile"] == "production"
+    assert trace["finish_class"] == "completed"
+
+
+def test_artifact_promotes_python_file_generation(
+    client: TestClient, captured: dict[str, Any],
+) -> None:
+    r = client.post("/v1/chat/completions", json={
+        "model": "local",
+        "messages": [{"role": "user", "content": "Write a file named demo.py that prints ok"}],
+        "max_tokens": 32000,
+        "tools": [{
+            "type": "function",
+            "function": {"name": "Write", "parameters": {"type": "object"}},
+        }],
+    })
+    assert r.status_code == 200, r.text
+    assert captured["chat"]["max_tokens"] == 8192
+    assert r.headers["x-localai-profile"] == "artifact"
+    trace = gw.stats["recent_requests"][-1]
+    assert trace["job_kind"] == "create_file"
+
+
+def test_artifact_promotes_html_generation(client: TestClient, captured: dict[str, Any]) -> None:
+    r = client.post("/v1/chat/completions", json={
+        "model": "local",
+        "messages": [{"role": "user", "content": "生成一份html，使用svg绘制鹈鹕"}],
+        "max_tokens": 32000,
+        "tools": [{
+            "type": "function",
+            "function": {"name": "Write", "parameters": {"type": "object"}},
+        }],
+    })
+    assert r.status_code == 200, r.text
+    assert captured["chat"]["max_tokens"] == 8192
+    assert r.headers["x-localai-profile"] == "artifact"
+    assert r.headers["x-localai-promote-reason"] == "requested_budget"
+    assert gw.BUDGET_NOTICE_MARK in captured["chat"]["messages"][0]["content"]
+    assert captured["chat"]["chat_template_kwargs"]["enable_thinking"] is False
+
+
+def test_artifact_not_promoted_for_ordinary_code_turn(
+    client: TestClient, captured: dict[str, Any],
+) -> None:
+    r = client.post("/v1/chat/completions", json={
+        "model": "local",
+        "messages": [{"role": "user", "content": "fix the null check in foo.py"}],
+        "max_tokens": 32000,
+        "tools": [{
+            "type": "function",
+            "function": {"name": "Edit", "parameters": {"type": "object"}},
+        }],
+    })
+    assert r.status_code == 200, r.text
+    assert captured["chat"]["max_tokens"] == 4096
+    assert r.headers["x-localai-profile"] == "production"
+    assert r.headers.get("x-localai-promote-reason") in (None, "")
+    assert gw.stats["recent_requests"][-1]["job_kind"] == "other"
+
+
+def test_explicit_production_header_locks_artifact(
+    client: TestClient, captured: dict[str, Any],
+) -> None:
+    r = client.post("/v1/chat/completions", json={
+        "model": "local",
+        "messages": [{"role": "user", "content": "生成一份html"}],
+        "max_tokens": 32000,
+    }, headers={"X-LocalAI-Profile": "production"})
+    assert r.status_code == 200, r.text
+    assert captured["chat"]["max_tokens"] == 4096
+    assert r.headers["x-localai-profile"] == "production"
+
+
+def test_length_finish_is_budget_exhausted_not_error(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, captured: dict[str, Any],
+) -> None:
+    errors_before = gw.stats["errors_total"]
+    exhausted_before = int(gw.stats["scheduler"].get("budget_exhausted_total") or 0)
+
+    async def fake_upstream(chat: dict[str, Any]) -> FakeUpstream:
+        captured["chat"] = json.loads(json.dumps(chat))
+        return FakeUpstream(payload={
+            "id": "chatcmpl_len",
+            "object": "chat.completion",
+            "model": "local",
+            "choices": [{
+                "index": 0,
+                "finish_reason": "length",
+                "message": {"role": "assistant", "content": "partial"},
+            }],
+            "usage": {"prompt_tokens": 8, "completion_tokens": 4096},
+        })
+
+    monkeypatch.setattr(gw, "_upstream_chat", fake_upstream)
+    r = client.post("/v1/chat/completions", json={
+        "model": "local",
+        "messages": [{"role": "user", "content": "write a long essay"}],
+        "max_tokens": 32000,
+    })
+    assert r.status_code == 200, r.text
+    assert gw.stats["errors_total"] == errors_before
+    assert gw.stats["scheduler"]["budget_exhausted_total"] == exhausted_before + 1
+    trace = gw.stats["recent_requests"][-1]
+    assert trace["finish_reason"] == "length"
+    assert trace["finish_class"] == "budget_exhausted"
+    assert r.headers["x-localai-finish-class"] == "budget_exhausted"
+
+
+def test_anthropic_clipped_length_is_end_turn(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def fake_upstream(chat: dict[str, Any]) -> FakeUpstream:
+        return FakeUpstream(payload={
+            "id": "chatcmpl_len",
+            "object": "chat.completion",
+            "model": "local",
+            "choices": [{
+                "index": 0,
+                "finish_reason": "length",
+                "message": {"role": "assistant", "content": "partial"},
+            }],
+            "usage": {"prompt_tokens": 8, "completion_tokens": 4096},
+        })
+
+    monkeypatch.setattr(gw, "_upstream_chat", fake_upstream)
+    r = client.post("/v1/messages", json={
+        "model": "local",
+        "max_tokens": 64000,
+        "messages": [{"role": "user", "content": "write a long essay"}],
+    })
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["stop_reason"] == "end_turn"
+    assert r.headers["x-localai-budget-clipped"] == "true"
+    assert r.headers["x-localai-max-tokens"] == "4096"

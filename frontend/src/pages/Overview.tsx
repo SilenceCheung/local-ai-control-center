@@ -13,6 +13,24 @@ export default function Overview() {
   const { data: rt, refresh } = usePoll<RuntimeStatus>(() => api.get("/runtime/status"), 5000);
   const { data: cfg, refresh: refreshCfg } = usePoll<AppConfig>(() => api.get("/settings"), 30000);
   const { data: agents } = usePoll<AgentInfo[]>(() => api.get("/agents"), 30000);
+  const { data: gw } = usePoll<{
+    stats?: {
+      scheduler?: { last_reject_code?: string | null };
+      inflight_requests?: {
+        request_id: string;
+        cancel_requested?: boolean;
+        requested_max_tokens?: number | null;
+        effective_max_tokens?: number | null;
+        budget_clipped?: boolean;
+        finish_class?: string;
+      }[];
+      recent_requests?: {
+        finish_class?: string;
+        requested_max_tokens?: number | null;
+        effective_max_tokens?: number | null;
+      }[];
+    } | null;
+  }>(() => api.get("/gateway/stats"), 4000);
   const { latest, memoryAdvisory } = useMetricsStream(60);
   const [busy, setBusy] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -34,6 +52,32 @@ export default function Overview() {
   const starting = rt?.status === "starting" || busy !== null;
   const rm = latest?.runtime;
   const apiBase = cfg ? `http://${cfg.api.host}:${cfg.api.port}/v1` : "http://127.0.0.1:8080/v1";
+  const lastReject = gw?.stats?.scheduler?.last_reject_code;
+  const inflight = gw?.stats?.inflight_requests?.[0];
+  const inflightId = inflight?.request_id;
+  const lastRecent = gw?.stats?.recent_requests?.at(-1);
+  const blockers: string[] = [];
+  if (!rt) blockers.push(t("overview.block.control"));
+  else {
+    if (!running) blockers.push(t("overview.block.runtime"));
+    if (rt.http_healthy !== true) blockers.push(t("overview.block.engine"));
+  }
+  if (lastReject === "local_queue_timeout") blockers.push(t("api.reject.timeout"));
+  else if (lastReject === "duplicate_inflight") blockers.push(t("api.reject.duplicate"));
+  else if (lastReject) blockers.push(t("api.reject.full"));
+
+  const copyApi = async () => {
+    await navigator.clipboard.writeText(apiBase);
+  };
+  const cancelInflight = async () => {
+    if (!inflightId) return;
+    setActionError(null);
+    try {
+      await api.post(`/gateway/requests/${inflightId}/cancel`);
+    } catch (e) {
+      setActionError(e instanceof Error ? e.message : String(e));
+    }
+  };
 
   return (
     <>
@@ -50,6 +94,90 @@ export default function Overview() {
         />
       )}
       {actionError && <ErrorPanel what={t("overview.err.action")} detail={actionError} />}
+
+      <Section title={t("overview.readiness")}>
+        <div className="card">
+          <div className="row" style={{ gap: 10, marginBottom: 8 }}>
+            <Badge kind={running && rt?.http_healthy ? "ok" : "warn"}>
+              {running && rt?.http_healthy ? t("overview.ready.yes") : t("overview.ready.no")}
+            </Badge>
+            <span>
+              {t("overview.ready.mode")}:{" "}
+              {rt ? (rt.mode === "fast" ? t("overview.dflash.on") : t("overview.dflash.off")) : t("common.emdash")}
+            </span>
+          </div>
+          <p style={{ margin: 0, color: "var(--text-2)", fontSize: 12.5 }}>
+            {rt?.target_model ?? t("overview.no_target")}
+            {" · "}
+            {(agents ?? []).some((a) => a.status === "connected")
+              ? t("overview.ready.agents.yes")
+              : t("overview.ready.agents.no")}
+          </p>
+        </div>
+      </Section>
+
+      <Section title={t("overview.actions")}>
+        <div className="card">
+          <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+            {!running && (
+              <button className="btn primary" disabled={starting} onClick={() => act("start")}>
+                {busy === "start" ? t("overview.starting") : t("overview.start")}
+              </button>
+            )}
+            {running && (
+              <button className="btn danger" disabled={starting} onClick={() => act("stop")}>
+                {busy === "stop" ? t("overview.stopping") : t("overview.stop")}
+              </button>
+            )}
+            <button className="btn" type="button" onClick={() => { void copyApi(); }}>
+              {t("overview.copy_api")}
+            </button>
+            {inflightId && (
+              <button className="btn danger" type="button" onClick={() => { void cancelInflight(); }}>
+                {t("api.cancel")}
+              </button>
+            )}
+            {inflightId && (
+              <span style={{ color: "var(--text-3)", fontSize: 11.5 }}>
+                {inflight?.cancel_requested ? t("api.cancel.pending") : t("api.cancel.hint")}
+                {inflight?.budget_clipped || (
+                  inflight?.requested_max_tokens != null
+                  && inflight?.effective_max_tokens != null
+                  && inflight.requested_max_tokens !== inflight.effective_max_tokens
+                ) ? (
+                  <> · {t("api.budget.layers", {
+                    requested: inflight.requested_max_tokens ?? "—",
+                    effective: inflight.effective_max_tokens ?? "—",
+                    engine: cfg?.runtime.default_max_tokens ?? "—",
+                  })}</>
+                ) : null}
+              </span>
+            )}
+            {!inflightId && lastRecent?.finish_class === "budget_exhausted" && (
+              <span style={{ color: "var(--text-3)", fontSize: 11.5 }}>
+                {t("api.finish.budget_exhausted")}
+                {lastRecent.requested_max_tokens != null && lastRecent.effective_max_tokens != null ? (
+                  <> · {t("api.budget.layers", {
+                    requested: lastRecent.requested_max_tokens,
+                    effective: lastRecent.effective_max_tokens,
+                    engine: cfg?.runtime.default_max_tokens ?? "—",
+                  })}</>
+                ) : null}
+              </span>
+            )}
+          </div>
+        </div>
+      </Section>
+
+      {blockers.length > 0 && (
+        <Section title={t("overview.blockers")}>
+          <div className="card">
+            {blockers.map((row) => (
+              <p key={row} style={{ margin: "0 0 8px", color: "var(--warn, #b45309)" }}>{row}</p>
+            ))}
+          </div>
+        </Section>
+      )}
 
       <Section title={t("overview.runtime")}>
         <div className="card">
@@ -153,19 +281,23 @@ export default function Overview() {
           </div>
           <div className="grid" style={{ gridTemplateColumns: "1fr 1fr", gap: 8 }}>
             <CopyField value={apiBase} label={t("overview.base")} />
-            <AliasField
-              alias={cfg?.api.alias ?? "Qwen3.8-27B-Heretic-8bit"}
-              aliasAuto={cfg?.api.alias_auto ?? true}
-              label={t("overview.model")}
-              onSave={async (name) => {
-                await api.put("/settings", { api: { alias: name, alias_auto: false } });
-                void refreshCfg();
-              }}
-              onReset={async () => {
-                await api.put("/settings", { api: { alias_auto: true } });
-                void refreshCfg();
-              }}
-            />
+            {cfg ? (
+              <AliasField
+                alias={cfg.api.alias}
+                aliasAuto={cfg.api.alias_auto}
+                label={t("overview.model")}
+                onSave={async (name) => {
+                  await api.put("/settings", { api: { alias: name, alias_auto: false } });
+                  void refreshCfg();
+                }}
+                onReset={async () => {
+                  await api.put("/settings", { api: { alias_auto: true } });
+                  void refreshCfg();
+                }}
+              />
+            ) : (
+              <CopyField value={t("common.emdash")} label={t("overview.model")} />
+            )}
           </div>
         </div>
       </Section>

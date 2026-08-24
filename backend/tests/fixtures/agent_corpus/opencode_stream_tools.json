@@ -1,0 +1,23 @@
+{
+  "id": "opencode_stream_tools",
+  "agent": "opencode",
+  "dialect": "chat",
+  "body": {
+    "model": "Qwen3.8-27B-4bit",
+    "stream": true,
+    "temperature": 0,
+    "max_tokens": 256,
+    "messages": [{"role": "user", "content": "USER_TURN"}],
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "read_file",
+          "description": "read a file",
+          "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}
+        }
+      }
+    ],
+    "tool_choice": "auto"
+  }
+}

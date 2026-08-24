@@ -13,6 +13,12 @@ let package = Package(
             name: "LocalAI",
             path: "Sources/LocalAI",
             swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
+        .testTarget(
+            name: "LocalAITests",
+            dependencies: ["LocalAI"],
+            path: "Tests/LocalAITests",
+            swiftSettings: [.swiftLanguageMode(.v5)]
         )
     ]
 )

@@ -1,0 +1,46 @@
+{
+  "id": "codex_previous_response",
+  "agent": "codex",
+  "dialect": "responses",
+  "first": {
+    "model": "Qwen3.8-27B-4bit",
+    "stream": true,
+    "instructions": "CODEX_SYSTEM",
+    "input": "USER_TURN",
+    "tools": [
+      {
+        "type": "function",
+        "name": "lookup_code",
+        "parameters": {"type": "object", "properties": {"name": {"type": "string"}}}
+      }
+    ],
+    "max_output_tokens": 256
+  },
+  "cached_id": "resp_corpus_1",
+  "cached_messages": [
+    {"role": "system", "content": "CODEX_SYSTEM"},
+    {"role": "user", "content": "USER_TURN"},
+    {
+      "role": "assistant",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "call_corpus",
+          "type": "function",
+          "function": {"name": "lookup_code", "arguments": "{\"name\":\"alpha\"}"}
+        }
+      ]
+    }
+  ],
+  "second": {
+    "model": "Qwen3.8-27B-4bit",
+    "previous_response_id": "resp_corpus_1",
+    "input": [
+      {
+        "type": "function_call_output",
+        "call_id": "call_corpus",
+        "output": "TOOL_OUTPUT"
+      }
+    ]
+  }
+}

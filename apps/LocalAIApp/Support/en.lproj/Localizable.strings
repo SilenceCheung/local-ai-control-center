@@ -2,6 +2,7 @@
 "app.name" = "Local AI";
 "common.copy" = "Copy";
 "common.retry" = "Retry";
+"common.dismiss" = "Dismiss";
 "common.cancel" = "Cancel";
 "common.show" = "Show";
 "common.hide" = "Hide";
@@ -74,6 +75,7 @@
 "lifecycle.hint.keep" = "Keep-API-after-Quit is on. Closing the menu bar leaves 8787 / 8080 running.";
 "popover.control_error" = "Control plane is not running";
 "popover.generic_error" = "Something went wrong";
+"console.request_error" = "This page could not refresh";
 "popover.start_control" = "Start Control Plane";
 "popover.first_run.title" = "This is the control room";
 "popover.first_run.body" = "The 27B model stays unloaded until you press Start. The control plane (ports 8787 / 8080) can be started here.";
@@ -97,6 +99,20 @@
 
 /* Overview */
 "overview.kicker" = "Apple Silicon local runtime · speculative decoding · agent gateway";
+"overview.readiness" = "Can you work now";
+"overview.ready.label" = "Production state";
+"overview.ready.yes" = "Ready";
+"overview.ready.no" = "Not ready";
+"overview.ready.mode" = "Mode";
+"overview.ready.agents" = "Agent traffic";
+"overview.ready.agents.yes" = "Seen recently";
+"overview.ready.agents.no" = "None seen";
+"overview.actions" = "Primary actions";
+"overview.copy_api" = "Copy API URL";
+"overview.blockers" = "Blockers";
+"overview.block.control" = "Control plane is not reachable. Open Local AI.app.";
+"overview.block.runtime" = "Runtime is stopped. Click Start.";
+"overview.block.engine" = "Engine is not healthy. Check Logs, then Restart.";
 "overview.runtime" = "Runtime";
 "overview.dflash" = "Speculative Decoding";
 "overview.api" = "API Server";
@@ -226,6 +242,8 @@
 "dflash.recipe.section" = "Runtime Recipe";
 "dflash.recipe.picker" = "Recipe";
 "dflash.recipe.unknown" = "Unknown recipe";
+"dflash.loading" = "Loading recipe snapshot…";
+"dflash.load_failed" = "Could not load the DFlash snapshot. Nothing is guessed as Heretic or Off.";
 "dflash.running.section" = "Effective Runtime";
 "dflash.running.mode" = "Decode mode";
 "dflash.running.fast" = "Fast · DFlash loaded";
@@ -308,11 +326,21 @@
 "api.errors" = "Errors";
 "api.last" = "Last request: %@";
 "api.queue" = "Waiting queue";
+"api.reject.last" = "Last 429 reason";
+"api.error_rate" = "Error rate";
+"api.reject.full" = "Queue full — concurrency protection, a previous request is still generating.";
+"api.reject.timeout" = "Wait timeout — the previous request held the slot longer than allowed.";
+"api.reject.duplicate" = "Duplicate in-flight request — the same turn is already running.";
 "api.admission" = "Admission controls";
 "api.admission.value" = "Duplicates %d · Timeouts %d · Budget caps %d";
 "api.inflight" = "Requests in progress";
 "api.inflight.detail" = "~%d input · %d tools · %d output cap · %.1f s elapsed";
+"api.inflight.budget" = "Client %d → gateway %d · engine %d";
+"api.budget.clip" = "Client %d → gateway %d";
+"api.finish.budget_exhausted" = "Budget exhausted — not a crash. Continue or Write the file next turn.";
 "api.cancel" = "Cancel request";
+"api.cancel.hint" = "Stops this gateway turn. A cold prefill may keep the GPU busy until that prefix finishes — not a Metal interrupt.";
+"api.cancel.pending" = "Cancel accepted. Waiting for the engine to finish the current prefill or decode.";
 "api.curl" = "Quick Test";
 
 /* Benchmark */
@@ -343,6 +371,32 @@
 "agents.test_fail" = "Connection test failed";
 "agents.needs_gateway" = "Protocol not adapted yet";
 "agents.snippet" = "Config snippet";
+"agents.shared" = "Shared endpoint";
+"agents.list" = "Agent";
+"agents.verify.install" = "1. Install";
+"agents.verify.config" = "2. Configure";
+"agents.verify.connect" = "3. Connect";
+"agents.verify.tools" = "4. Tool call";
+"agents.verify.long_request" = "5. Long request";
+"agents.verify.state.manual" = "Follow the guide";
+"agents.verify.state.ready" = "Endpoint ready";
+"agents.verify.state.pass" = "Seen recently";
+"agents.verify.state.seen" = "Seen earlier";
+"agents.verify.state.unknown" = "Not verified";
+"agents.verify.state.absent" = "No evidence";
+"agents.verify.state.evidence" = "Has evidence";
+"agents.last_request" = "Last request";
+"agents.last_reject" = "Last reject";
+"agents.guide.missing" = "Setup guide is missing its translation key. Do not show the English backend draft.";
+"agent.contract.p1_chat" = "P1: Chat contract is shared with OpenCode. No separate repo gate in this wave.";
+"agent.guide.cursor" = "Cursor Settings → Models → API Keys → override Base URL to {base}, key {key}, model {model}. Some Cursor features still go through Cursor cloud.";
+"agent.guide.codex" = "Add a Responses provider in ~/.codex/config.toml. Base {base}, key {key}, model {model}.";
+"agent.guide.opencode" = "Add an OpenAI-compatible provider in ~/.config/opencode/opencode.json. Base {base}, key {key}, model {model}.";
+"agent.guide.cline" = "Cline → OpenAI Compatible. Base {base}, key {key}, model {model}.";
+"agent.guide.roo" = "Roo Code → OpenAI Compatible. Base {base}, key {key}, model {model}.";
+"agent.guide.grok" = "Add ~/.grok/config.toml local model {model} at {base} with key {key}. The gateway yields the slot to the main turn, not the tiny helper stream.";
+"agent.guide.claude_code" = "Set ANTHROPIC_BASE_URL={base} (no /v1, no trailing slash), ANTHROPIC_API_KEY={key}, ANTHROPIC_MODEL={model}, and CLAUDE_CODE_MAX_OUTPUT_TOKENS={budget}. CodeG/Claude append /v1/messages?beta=true. Do not set the Claude output cap to 64000 against this machine — the gateway clips to {budget}. Create-file turns may use the artifact deadline. Send X-LocalAI-Profile: deep only when you need 16384. Write or edit files with tools — do not dump the whole file only in chat. An empty-directory glob (*.html / *.py) is not a failure; write the file.";
+"agent.guide.claude_code.note" = "The Claude Code “exceeded 64000 output tokens” banner is a client cap, not Local AI max context (128K). Point at 8080 and set CLAUDE_CODE_MAX_OUTPUT_TOKENS to the budget above. Raising App context does not fix that error.";
 "agents.empty.title" = "No agent profiles";
 "agents.empty.body" = "Start the control plane so agent templates can load.";
 
@@ -384,6 +438,7 @@
 "settings.recipe.heretic" = "Heretic (default)";
 "settings.recipe.official" = "Official DFlash 2";
 "settings.recipe.heretic.sub" = "Uncensored Qwen3.8 8-bit + community DFlash 1 draft";
+"settings.recipe.loading" = "Loading saved recipe…";
 "settings.recipe.official.sub" = "mlx-community Qwen3.8 4-bit + z-lab DFlash 2 draft";
 "settings.services" = "Services";
 "settings.advanced" = "Advanced";
@@ -405,7 +460,9 @@
 "settings.locate_prompt" = "Choose the Local AI Control Center project folder (it contains backend/main.py).";
 "settings.locate.fail" = "That folder does not contain backend/main.py.";
 "settings.context" = "Max context";
-"settings.tokens" = "Default max tokens";
+"settings.context.sub" = "How much the engine can read. Requires Start. Not Claude’s 64k output cap.";
+"settings.tokens" = "Agent per-turn output budget";
+"settings.tokens.sub" = "Shared by gateway and engine. Prefer 8192 with CLAUDE_CODE_MAX_OUTPUT_TOKENS. Do not set 64000. Restart 8080 after change; Start 27B for the engine cap.";
 "settings.thinking" = "Thinking mode";
 "settings.thinking.sub" = "Qwen3.8 reasoning traces";
 "settings.autoload" = "Auto-load model when control plane starts";

@@ -188,16 +188,36 @@ struct ConsoleView: View {
             .padding(Space.xl)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         } else {
-            switch store.consolePage {
-            case .overview: OverviewPage()
-            case .models: ModelsPage()
-            case .runtime: RuntimePage()
-            case .dflash: DFlashPage()
-            case .api: APIPage()
-            case .benchmark: BenchmarkPage()
-            case .agents: AgentsPage()
-            case .monitoring: MonitoringPage()
-            case .logs: LogsPage()
+            VStack(spacing: 0) {
+                if let error = store.pageError {
+                    ErrorBanner(
+                        title: L10n.t("console.request_error"),
+                        detail: error,
+                        retry: store.canRetryPageError ? store.retryPageError : nil,
+                        dismiss: store.dismissPageError
+                    )
+                    .padding(.horizontal, Space.lg)
+                    .padding(.top, Space.md)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                }
+                Group {
+                    switch store.consolePage {
+                    case .overview: OverviewPage()
+                    case .models: ModelsPage()
+                    case .runtime: RuntimePage()
+                    case .dflash: DFlashPage()
+                    case .api: APIPage()
+                    case .benchmark: BenchmarkPage()
+                    case .agents: AgentsPage()
+                    case .monitoring: MonitoringPage()
+                    case .logs: LogsPage()
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .animation(.easeOut(duration: 0.2), value: store.pageError)
+            .onChange(of: store.consolePage) { _, _ in
+                store.dismissPageError()
             }
         }
     }

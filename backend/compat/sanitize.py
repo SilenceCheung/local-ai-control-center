@@ -82,6 +82,31 @@ def _append_user_nudge(messages: list[Any], name: str) -> list[Any]:
     return out
 
 
+_ENGINE_ROLES = {"system", "user", "assistant", "tool"}
+
+
+def normalize_message_roles(messages: list[Any]) -> list[Any]:
+    """Qwen rejects developer/function/unknown roles with 'Unexpected message role.'"""
+    if not isinstance(messages, list):
+        return messages
+    out: list[Any] = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            out.append(msg)
+            continue
+        role = str(msg.get("role") or "user").strip().lower()
+        if role in {"developer", "instruction"}:
+            role = "system"
+        elif role == "function":
+            role = "tool"
+        elif role not in _ENGINE_ROLES:
+            role = "user"
+        copy = dict(msg)
+        copy["role"] = role
+        out.append(copy)
+    return out
+
+
 def coalesce_system_messages(messages: list[Any]) -> list[Any]:
     """Qwen chat templates reject a system turn after a user turn.
 
@@ -183,6 +208,6 @@ def sanitize_chat_body(body: dict[str, Any]) -> dict[str, Any]:
 
     msgs = out.get("messages")
     if isinstance(msgs, list):
-        out["messages"] = coalesce_system_messages(msgs)
+        out["messages"] = coalesce_system_messages(normalize_message_roles(msgs))
 
     return out

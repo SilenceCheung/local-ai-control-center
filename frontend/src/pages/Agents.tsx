@@ -31,6 +31,16 @@ export default function Agents() {
       <h1 className="page-title">{t("nav.agents")}</h1>
       <p className="page-sub">{t("agents.sub")}</p>
 
+      <Section title={t("agents.shared")}>
+        <div className="card">
+          <div className="grid" style={{ gridTemplateColumns: "1fr", gap: 6 }}>
+            <CopyField label={t("api.base")} value={(agents ?? [])[0]?.config.base_url ?? "http://127.0.0.1:8080/v1"} />
+            <CopyField label={t("api.key")} value={(agents ?? [])[0]?.config.api_key ?? "local"} />
+            <CopyField label={t("api.model")} value={(agents ?? [])[0]?.config.model ?? ""} />
+          </div>
+        </div>
+      </Section>
+
       <Section
         title={t("agents.test_box")}
         actions={
@@ -42,11 +52,10 @@ export default function Agents() {
         <div className="card">
           {!test && !testing && (
             <p style={{ color: "var(--text-2)", margin: 0, fontSize: 12.5 }}>
-              Sends a real request through the public endpoint (models list + a tiny completion) —
-              exactly what an agent does on first connect.
+              {t("agents.test.intro")}
             </p>
           )}
-          {testing && <p style={{ margin: 0 }}><span className="spin" /> Running end-to-end test…</p>}
+          {testing && <p style={{ margin: 0 }}><span className="spin" /> {t("agents.test.running")}</p>}
           {test && (
             test.ok ? (
               <div>
@@ -75,12 +84,40 @@ export default function Agents() {
                 <span style={{ color: "var(--text-3)", fontSize: 11.5 }}>{t("agents.protocol", { p: a.protocol.toUpperCase() })}</span>
               </span>
             </div>
-            <p style={{ color: "var(--text-2)", fontSize: 12.5, marginTop: 0 }}>{a.instructions}</p>
-            {!a.not_supported_natively && (
-              <div className="grid" style={{ gridTemplateColumns: "1fr", gap: 6 }}>
-                <CopyField label={t("api.base")} value={a.config.base_url} />
-                <CopyField label={t("api.key")} value={a.config.api_key} />
-                <CopyField label={t("api.model")} value={a.config.model} />
+            <p style={{ color: "var(--text-2)", fontSize: 12.5, marginTop: 0 }}>
+              {a.instruction_key
+                ? t(a.instruction_key as never, a.instruction_args)
+                : t("agents.guide.missing")}
+            </p>
+            {a.verification && (
+              <div className="grid" style={{ gridTemplateColumns: "1fr 1fr", gap: 6, marginBottom: 10 }}>
+                {(["install", "config", "connect", "tools", "long_request"] as const).map((step) => (
+                  <div key={step} className="row" style={{ justifyContent: "space-between" }}>
+                    <span className="stat-label">{t(`agents.verify.${step}` as never)}</span>
+                    <span>{t(`agents.verify.state.${a.verification?.[step] ?? (step === "tools" || step === "long_request" ? "absent" : "unknown")}` as never)}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+            {(a.instruction_key_note || a.contract_note || a.last_request_id || a.last_reject_code) && (
+              <div className="grid" style={{ gridTemplateColumns: "1fr 1fr", gap: 6, marginBottom: 10 }}>
+                {(a.instruction_key_note || a.contract_note) && (
+                  <div style={{ gridColumn: "1 / -1", color: "var(--text-3)", fontSize: 11.5 }}>
+                    {a.instruction_key_note ? t(a.instruction_key_note as never) : t("agent.contract.p1_chat")}
+                  </div>
+                )}
+                {a.last_request_id && (
+                  <div className="row" style={{ justifyContent: "space-between" }}>
+                    <span className="stat-label">{t("agents.last_request")}</span>
+                    <code style={{ fontSize: 11 }}>{a.last_request_id}</code>
+                  </div>
+                )}
+                {a.last_reject_code && (
+                  <div className="row" style={{ justifyContent: "space-between" }}>
+                    <span className="stat-label">{t("agents.last_reject")}</span>
+                    <code style={{ fontSize: 11 }}>{a.last_reject_code}</code>
+                  </div>
+                )}
               </div>
             )}
             {a.config_snippet && (

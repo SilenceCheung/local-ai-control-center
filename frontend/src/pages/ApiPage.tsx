@@ -9,6 +9,16 @@ interface GatewayStats {
     started_at: number; requests_total: number; requests_active: number;
     errors_total: number; tokens_generated: number; last_request_at: number | null;
     agents_seen: Record<string, number>;
+    scheduler?: {
+      waiting?: number; max_queue?: number; last_reject_code?: string | null;
+      budget_exhausted_total?: number;
+    };
+    recent_requests?: {
+      finish_class?: string;
+      requested_max_tokens?: number | null;
+      effective_max_tokens?: number | null;
+      budget_clipped?: boolean;
+    }[];
   } | null;
 }
 
@@ -20,6 +30,18 @@ export default function ApiPage() {
 
   const base = cfg ? `http://${cfg.api.host}:${cfg.api.port}/v1` : "http://127.0.0.1:8080/v1";
   const s = gw?.stats;
+  const lastRecent = s?.recent_requests?.at(-1);
+  const finishKey = lastRecent?.finish_class === "budget_exhausted"
+    ? "api.finish.budget_exhausted"
+    : lastRecent?.finish_class === "cancelled"
+      ? "api.finish.cancelled"
+      : lastRecent?.finish_class === "rejected"
+        ? "api.finish.rejected"
+        : lastRecent?.finish_class === "error"
+          ? "api.finish.error"
+          : lastRecent?.finish_class === "completed"
+            ? "api.finish.completed"
+            : null;
 
   return (
     <>
@@ -30,19 +52,23 @@ export default function ApiPage() {
         <div className="grid" style={{ gridTemplateColumns: "1fr", gap: 8 }}>
           <CopyField label={t("api.base")} value={base} />
           <CopyField label={t("api.key")} value={cfg?.api.api_key ?? "local"} />
-          <AliasField
-            alias={cfg?.api.alias ?? "Qwen3.8-27B-Heretic-8bit"}
-            aliasAuto={cfg?.api.alias_auto ?? true}
-            label={t("api.model")}
-            onSave={async (name) => {
-              await api.put("/settings", { api: { alias: name, alias_auto: false } });
-              void refreshCfg();
-            }}
-            onReset={async () => {
-              await api.put("/settings", { api: { alias_auto: true } });
-              void refreshCfg();
-            }}
-          />
+          {cfg ? (
+            <AliasField
+              alias={cfg.api.alias}
+              aliasAuto={cfg.api.alias_auto}
+              label={t("api.model")}
+              onSave={async (name) => {
+                await api.put("/settings", { api: { alias: name, alias_auto: false } });
+                void refreshCfg();
+              }}
+              onReset={async () => {
+                await api.put("/settings", { api: { alias_auto: true } });
+                void refreshCfg();
+              }}
+            />
+          ) : (
+            <CopyField label={t("api.model")} value={t("common.emdash")} />
+          )}
         </div>
         <p style={{ color: "var(--text-3)", fontSize: 11.5, marginTop: 8 }}>
           {t("api.listen")}
@@ -68,7 +94,33 @@ export default function ApiPage() {
             <Stat label={t("api.errors")} value={s?.errors_total ?? t("common.emdash")} />
           </div>
           <p style={{ color: "var(--text-3)", fontSize: 11.5, marginTop: 14 }}>
+            {t("api.cancel.hint")}
+          </p>
+          <p style={{ color: "var(--text-3)", fontSize: 11.5, marginTop: 14 }}>
             {t("api.last", { t: fmtTime(s?.last_request_at) })}
+            {s?.scheduler?.last_reject_code ? (
+              <> · {t("api.reject.last")}: {t(
+                s.scheduler.last_reject_code === "local_queue_timeout"
+                  ? "api.reject.timeout"
+                  : s.scheduler.last_reject_code === "duplicate_inflight"
+                    ? "api.reject.duplicate"
+                    : "api.reject.full"
+              )}</>
+            ) : null}
+            {s && s.requests_total > 0 ? (
+              <> · {t("api.error_rate")}: {((s.errors_total * 100) / s.requests_total).toFixed(1)}%</>
+            ) : null}
+            {typeof s?.scheduler?.budget_exhausted_total === "number" ? (
+              <> · {t("api.exhausted.total")}: {s.scheduler.budget_exhausted_total}</>
+            ) : null}
+            {lastRecent?.requested_max_tokens != null && lastRecent.effective_max_tokens != null ? (
+              <> · {t("api.budget.layers", {
+                requested: lastRecent.requested_max_tokens,
+                effective: lastRecent.effective_max_tokens,
+                engine: cfg?.runtime.default_max_tokens ?? "—",
+              })}</>
+            ) : null}
+            {finishKey ? <> · {t(finishKey)}</> : null}
           </p>
         </div>
       </Section>
@@ -97,7 +149,7 @@ export default function ApiPage() {
           <code style={{ whiteSpace: "pre-wrap", display: "block", fontSize: 11.5, lineHeight: 1.7 }}>
 {`curl ${base}/chat/completions \\
   -H "Content-Type: application/json" \\
-  -d '{"model": "${cfg?.api.alias ?? "Qwen3.8-27B-Heretic-8bit"}", "messages": [{"role": "user", "content": "Hello"}], "max_tokens": 100, "stream": true}'`}
+  -d '{"model": "${cfg?.api.alias || "<alias>"}", "messages": [{"role": "user", "content": "Hello"}], "max_tokens": 100, "stream": true}'`}
           </code>
         </div>
       </Section>

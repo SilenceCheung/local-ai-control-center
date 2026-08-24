@@ -6,7 +6,7 @@
 
 | 项 | 值 |
 |---|---|
-| 版本 | **v0.5.1-agent** · 真机 L0–L6 签字（2026-08-23 晚 `LACC_L6_FULL=1`）。`dist/Local AI.app` **0.5.1 (23)** ad-hoc（`adhoc,runtime`）。**不可发行** |
+| 版本 | **v0.5.1-agent + production-runtime-hardening** · 2026-08-24 新增上下文真值、协作取消、drain restart、stall watchdog、Prometheus 与客户端版本契约。`dist/Local AI.app` **0.5.1 (23)** ad-hoc（`adhoc,runtime`）。**不可发行** |
 | 项目真实路径 | `~/AI/local-ai-control-center`（工作区 `Dflsh/local-ai-control-center` 是符号链接） |
 | Web 后台 | http://127.0.0.1:8787（**随 Local AI.app 会话**；默认 Quit 后释放，非登录常驻） |
 | 模型 API | http://127.0.0.1:8080/v1 · key `local` · 当前 model `Qwen3.8-27B-4bit`（`api.alias`；`alias_auto` 时随 Target 变） |
@@ -22,7 +22,7 @@
 | 跨进程状态 | `data/runtime_state.json` · `data/gateway_stats.json` · `data/response_memory.json` · `data/lacc.db`(SQLite) |
 | launchd | `com.localai.controlcenter.{backend,gateway}`（`RunAtLoad=false`；KeepAlive 仅在 job 已 load 时崩溃拉起。默认 Quit 会 `bootout`） |
 | CLI | `~/.local/bin/local-ai {start,stop,restart,restart-gateway,status,benchmark,logs,open,app}`。改网关用 `restart-gateway` / `scripts/restart_gateway.sh`，**不要** `local-ai restart`（那会动 18080） |
-| 必检 | `.venv/bin/python -m pytest -q --ignore=backend/tests/test_api.py --ignore=backend/tests/test_agent_loop.py` · `cd frontend && pnpm build && pnpm lint` · App：`bash scripts/test_swift.sh && bash scripts/build_app.sh`。实时 Agent 用例必须单独串行跑并记录队列状态。生产力签字：`.venv/bin/python scripts/productivity_matrix.py` → `docs/AGENT-PRODUCTIVITY-EVIDENCE.md`。任务完成**一类**（空目录新建文件必须落盘，不限 HTML）：`.venv/bin/python scripts/check_artifact_job.py` 或 `--only L6`；全套 `LACC_L6_FULL=1`。`soak_agent_serial.py` 只是 L2 附属，不是生产签名 |
+| 必检 | `.venv/bin/python -m pytest -q backend/tests` · `cd frontend && npm run build` · App：`bash scripts/test_swift.sh && bash scripts/build_app.sh`。客户端升级先跑 `.venv/bin/python scripts/check_agent_contracts.py`，再按需跑 `productivity_matrix.py`。2h/8h 长测由用户线下执行 `scripts/soak_production.py --hours 2|8`；本轮未执行，不能宣称长 soak 已过 |
 
 ## 接手必读（5 分钟）
 
@@ -32,11 +32,24 @@
 4. 项目**必须**在 `~/AI/`：macOS TCC 拦截 launchd 访问 Desktop（实测 exit 78，`ls` 都会 Operation not permitted）。
 5. **菜单栏 App 消费 `/api`，同时拥有会话生命周期**：打开 App 拉起 8787/8080（不自动加载 27B）；Start 加载模型；Stop 只卸载；**默认 Quit 卸载模型并 bootout 控制面**（Settings 可「退出后保持 API」）。Swift 模型字段必须跟 `backend/api/routes.py` 的 snake_case JSON 对齐（`convertFromSnakeCase`）。构建只能走 `scripts/build_app.sh`。UI 字符串走 `Support/{en,zh-Hans}.lproj/Localizable.strings` + `L10n.t`；**必须显式加载 `.lproj` 包**（`system` 下任意 `zh*` 系统语言 → 简体），禁止只依赖 `Bundle.main` 自动匹配。Web 走 `frontend/src/i18n/`。可选覆盖写入 `config.yaml` 的 `ui.language`（App 在 **Settings** 改语言，菜单栏 Popover 不再放语言选择）。禁止写死 `/Users/<username>/...` 作为项目根。登录项启动的是 **App**，不是无界面 8787。**禁止** `pip install dflash` 覆盖 `dflash-mlx` 的 `dflash serve`。Fast 配方在 Settings：`heretic`（默认）与 `official_dflash2`。模型下载落到 `model_dirs` 里第一个非 HF hub 目录（默认 `~/.lmstudio/models/{org}/{name}`）；换库必须手动选文件夹或把文件夹拖到 Models / Settings General，禁止静默改路径。菜单栏状态图标必须是 **template SF Symbol**。Console 侧栏用 `HStack`+`List`，Models 检查器用页内 `HStack` 分栏，**禁止** `NavigationSplitView` / `HSplitView` / `.inspector` / `.searchable`（macOS 上会在后台线程建 `NSSplitViewController` 并 SIGABRT）。分发目标 Developer ID 公证（`scripts/notarize.sh`，profile `local-ai-notary` 或 `$NOTARY_PROFILE`），**不加 App Sandbox**。多层图标要 Icon Composer + Xcode，当前是单层 icns。
 6. **模型下载所有权与删除边界**：下载页只管理本 App 发起的任务，不能把其他软件下载留下的 `.part` 认领成“已暂停”。旧账本会与磁盘重新对账：外部已完成的 legacy 记录自动退场并触发模型库重扫；本 App 发起但被外部补完的任务标记 `completion_source=disk`。「从列表移除」只删账本；「清理下载残片」只删 `.part` 与 `.download-incomplete`；完整模型整目录删除只允许从「已安装」发起，API 要求 `scope=installed_model` + 精确 `confirm_model_id`。旧 `/models/pull/cancel` 等于暂停。
-7. **8080 是 Agent 开发运行时**，不是聊天转发。四份 P0 契约见 `docs/AGENT-CONTRACTS.md`。Grok/Codex 的 `/v1/responses`、Chat `tool_choice`、Claude Code 的 `/v1/messages` 在 `backend/compat/` 译成引擎 Chat Completions。Codex `previous_response_id` 落盘 `data/response_memory.json`（最多 32 条，原子写）。Codex 的 `role: developer` 必须先映射成 `system`，否则 Qwen 回引擎 404 `Unexpected message role.`。Claude 429 使用 Anthropic `type=error` 信封，避免显示「模型不存在」。默认 production 配方：输出上限 4096、工具任务关闭隐藏思考、最多 2 个等待、排队超时默认对齐 **300s production deadline**（可被占槽剩余截止拉长）；429 必须区分 `local_queue_full` / `local_queue_timeout` / `duplicate_inflight`。**新建文件一类**（HTML / Python / markdown，不是「只验鹈鹕 HTML」）大产出可自动升到 `artifact`（8192 / 450s）；普通修文件不升档。`X-LocalAI-Profile: production` 锁定 4096；显式 `deep` 才放到 16384。Settings「Agent 单轮输出预算」(`runtime.default_max_tokens`) 是推荐的 `CLAUDE_CODE_MAX_OUTPUT_TOKENS` 与 artifact 上限（配置 4096 时仍推荐 **8192**），不要设 64000。Claude「超过 64000 输出 token」是**客户端输出帽**，不是 App 最大上下文（128K）；把上下文拨到 256K 修不了。网关裁过的 `length` 对 Anthropic 回 `stop_reason=end_turn`（未裁才是 `max_tokens`），`finish_class` 仍是 `budget_exhausted`。`finish_reason=length` 是预算用尽，不是崩溃。空目录 `*.html` / `*.py` nomatch 不是网关故障。真机任务完成看 L6 类门禁，不是只看 HTTP 200。相同请求不会重复入队。改网关后必须重启 **8080 only**：`bash scripts/restart_gateway.sh` 或 `local-ai restart-gateway`（断言 18080 PID 不变且 `model_loaded`）。**不要** `local-ai restart`。Agents 页 `tools`/`long_request` 只允许 `evidence` 或 `absent`。真机签字只认 `docs/AGENT-PRODUCTIVITY-EVIDENCE.md`（当前 L0–L6；`signed_through=L5` 仍是取消/会话门槛，L6 是落盘类）。
+7. **8080 是 Agent 开发运行时**，不是聊天转发。协议与版本矩阵见 `docs/AGENT-COMPATIBILITY.md` + `config/agent-contracts.yaml`。网关把 Responses、Anthropic Messages 和 Chat Completions 统一到引擎。上下文按真实 chat template 精确计数，公开上限是 `min(running engine, model, tokenizer)`；当前 tokenizer=262144、运行引擎=131072，故实际 **131072**。另留 512 token 控制余量；超限在占用 Metal 前返回 `context_length_exceeded`，绝不静默删 tool history。配置改了但 Runtime 未重启时仍以 running launch 为准。默认 production 输出 4096，artifact 8192，deep 16384。重启按钮在有活动任务时进入 drain，空闲后再重载；不可观测时拒绝假定空闲。Fast 请求连续 180s 无进展并确认 3 次才自动回退 Safe。DFlash 安装后必须应用 `patches/dflash-mlx-cooperative-cancel.patch`；取消会关闭上游，`ctx.stop()` 在下一个 prefill chunk/decode boundary 生效，但 `hard_cancel=false`、`metal_interrupt=absent`。改网关用 `scripts/restart_gateway.sh`；Runtime 参数/补丁变更用 `/api/runtime/restart-when-idle`。
 
 > **分发决策（2026-08-21）**：Developer ID + 公证继续作为 Track A 主版本，且保持无 Sandbox；Mac App Store 是 Track B 独立架构支线，必须独立 target、bundle id、entitlements、helper、文件权限与发布门禁。不得给 Track A 直接打开 Sandbox。完整边界见 `docs/DISTRIBUTION-STRATEGY.md`。
 
 ## §0 变更日志（倒序）
+
+### 0.0 · 2026-08-24 — Production Runtime Hardening（本轮当前事实）
+
+| 主题 | 已落地 | 证据 |
+|---|---|---|
+| 上下文真值 | tokenizer 262144、running engine 131072 → 对外 131072；精确 chat-template count；超限前置 400，不裁历史 | `/api/runtime/context-capabilities`、`/v1/models`、响应头 |
+| 取消传播 | 网关主动关闭上游；固定 DFlash patch 在 prefill chunk 检查 `ctx.stop()` | 72058-token probe 在 2048 prefill 时取消：gateway 0.04s、engine 8.53s 清空 |
+| 生命周期 | 重启有负载时 drain；Runtime progress 180s × 3 才判 stall，Fast 自动回退 Safe | `RuntimeManager.restart_when_idle/_watch_progress` |
+| 观测 | 8080 `/metrics` Prometheus；context rejection、queue、cancel counters；不含 prompt/模型路径 | curl smoke |
+| 协议治理 | Codex 0.134.0、Claude/ccb 2.8.4、OpenCode 1.18.18、Grok 1.0.5 固化版本契约 | `check_agent_contracts.py` 无 drift |
+| 构建 | Python 139 passed / 1 skipped；三协议真机 200；Swift 5/5；前端 production；App ad-hoc + Hardened Runtime | 本轮日志 |
+
+**未做/不得宣称**：未执行 2h/8h soak；未实现 Metal kernel interrupt；本轮短取消是 10s 内的 cooperative cancel，不等于硬中断。
 
 ### 0.0 · 2026-08-23 — 对上一轮矩阵做独立复验（第二遍）
 
@@ -926,8 +939,8 @@
 - 公开模型名：`api.alias` + `api.alias_auto` + `api.alias_source`。自动名由 `pretty_alias(target)` 生成。Gateway `/v1/models` 列出 alias（及 Target id）。请求体里的 model 一律重写成已加载路径。
 - **流式思考字段差异**（踩过的坑）：dflash=`delta.reasoning_content`，mlx_lm=`delta.reasoning`——计 token 两个都要认。
 - **Agent 协议**：网关把 `/v1/responses`、`/v1/messages` 译成上游 `/v1/chat/completions`。`tool_choice` 函数指定降为 `auto`。`previous_response_id` 最多记 32 条并原子写入 `data/response_memory.json`，**流式回合必须连 `tool_calls` 一起记**。心跳 `: keepalive` 每 15s，且不得取消上游 `aiter_bytes`。Claude Code/CodeG：规范化 path 里的 `?beta=true` 与双斜杠；提供 `/v1/messages/count_tokens` 与 `/api/hello`；**流式完成前不放引擎锁**；把后置 `system` 折到开头。`sanitize_chat_body` 先 `normalize_message_roles`（`developer`/`instruction`→`system`，`function`→`tool`，未知→`user`）再 `coalesce_system_messages`。Anthropic 429 使用 `type=error` 信封。契约见 `docs/AGENT-CONTRACTS.md`、`backend/tests/test_compat.py`、`test_gateway_http.py`、`test_agent_loop.py`、`test_agent_contracts.py`。生产力签字只认 `docs/AGENT-PRODUCTIVITY-EVIDENCE.md`（v0.5.1-agent = L5）。
-- **`GET /gateway/stats`**：进程内 `stats` + `inflight_requests`。`scheduler.last_reject_code` 是本 gateway 进程最近一次准入拒绝：`local_queue_full`（等待位已满，HTTP 429）/ `local_queue_timeout`（排队超过预算，HTTP 429）/ `duplicate_inflight`（相同请求已在途，HTTP 409）。`None` 表示启动后还没有拒绝。429 响应头 `X-LocalAI-Queue-Reason` 与 `error.code` 使用同一值。`scheduler.hard_cancel` 恒为 `false`，`metal_interrupt` 为 `absent`（dflash-mlx 0.1.10 无公开 interrupt）。`engine_generation_active` 表示 18080 `/metrics` 仍有 `current_request`。inflight 行含 `cancel_requested`。控制面 `GET /api/gateway/stats` 包一层 `{ok, live, stats}`。App / Web API 页读这个字段，禁止再把三种原因合成「错误+1」。
-- **取消**：`POST /gateway/requests/{id}/cancel` 返回 `{ok, hard_cancel:false, metal_interrupt:"absent", message}`。只停网关回合；冷 prefill 时 GPU 可能仍跑完这一段。禁止 UI 写成「10 秒硬停」。
+- **`GET /gateway/stats`**：进程内 `stats` + `inflight_requests`。除 queue/duplicate/cancel/budget 外，新增 `context_rejected_total`。`scheduler.hard_cancel=false`、`cooperative_cancel=true`、`metal_interrupt=absent`。8080 `GET /metrics` 提供无 prompt、低基数 Prometheus 指标。
+- **取消**：`POST /gateway/requests/{id}/cancel` 返回 `{ok, hard_cancel:false, cooperative_cancel:true, metal_interrupt:"absent"}`，主动关闭上游；固定 DFlash 补丁在下一个 2048-token prefill chunk 或 decode boundary 检查停止。本轮 72K prompt 短验收为 8.53s engine clear；仍禁止称 Metal 硬停。
 - **预算与任务完成（一类）**：裁 `max_tokens` 时注入 `Local runtime job rules`。inflight/recent 含 `budget_clipped`、`requested_max_tokens`、`finish_class`、`job_kind`。`length` → `budget_exhausted`，独立计数，不进 `errors_total`。网关已裁剪的 Anthropic `length` 对外是 `stop_reason=end_turn`，未裁才是 `max_tokens`。`GET /gateway/stats` 的 `scheduler` 另含 `agent_output_budget` / `production_max_tokens` / `deep_max_tokens`。空目录 `*.html` / `*.py` nomatch 不是网关故障。create-file 类定义在 `backend/job_stability.py`；L6 默认验写 `demo.py`，HTML 只是实例。`agent_output_budget()`：Settings ≥4096 时推荐/artifact=`max(knob,8192)`；普通回合仍默认 4096。
 
 ## §3 排障
@@ -949,7 +962,7 @@
 | Discover 搜索 502 / 没有推荐 | `huggingface_hub` 1.x 禁止 `list_models(direction=)`。空查询也会拉热门 MLX。改完必须重启 8787 |
 | 下载中断后从头开始 | v0.3.11 起半成品是 `{file}.part`。v0.3.16 用下载列表暂停/继续；删除才会清文件夹 |
 | 其他软件下载时，下载页没有“暂停”行 | 这是当前正确语义：下载页只管理本 App 发起的任务。外部完成后点 Rescan（若存在旧 legacy 记录会自动对账并重扫），模型应出现在“已安装”，不得恢复旧的自动认领行为 |
-| 点了取消 GPU 还在忙 | 这是当前真值，不是坏了。`POST /gateway/requests/{id}/cancel` 只停网关回合；`hard_cancel=false`，`metal_interrupt=absent`。冷 prefill 可能再跑 30s+。禁止写成「10 秒硬停」 |
+| 点了取消 GPU 还在忙 | 先确认新 Runtime 已加载 cooperative patch。取消会关闭上游并在下一个 prefill chunk/decode boundary 停止；当前门槛短测 8.53s。仍然 `hard_cancel=false` / `metal_interrupt=absent`；单个正在执行的 Metal kernel 不能被抢占 |
 | Claude 要了 32000 却只写到一半 / 像报错 | 生产默认 4096。看 `finish_class=budget_exhausted` 和「客户端 N → 实际 M」。**新建文件**一类（不限 HTML）首轮会升到 artifact 8192。空 `*.html` / `*.py` nomatch 不是故障 |
 | Claude Code「exceeded the 64000 output token maximum」 | **客户端输出帽**，不是 App 最大上下文。设 `CLAUDE_CODE_MAX_OUTPUT_TOKENS=8192`（与 artifact 对齐），不要 64000，也不要把上下文拨到 256K。网关裁过的 `length` 现在回 `end_turn`，避免 Claude 把我们的 4096 裁剪误报成撞了 64k |
 | 429 / 409 分不清 | 看 `/gateway/stats` 的 `scheduler.last_reject_code` 或响应头 `X-LocalAI-Queue-Reason`：`local_queue_full` 是等待位满，`local_queue_timeout` 是排队超时，`duplicate_inflight` 是相同请求已在途（HTTP 409）。不要再把超时写成「队列满」 |

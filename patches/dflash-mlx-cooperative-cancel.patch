@@ -1,0 +1,11 @@
+--- a/dflash_mlx/server/request_loop.py
++++ b/dflash_mlx/server/request_loop.py
+@@ -180,6 +180,8 @@ def consume_dflash_events(
+                     )
+                     sys.stderr.flush()
+                     rqueue.put((processed, total))
++                    if _context_should_stop(ctx):
++                        break
+                     printed_prefill_progress = True
+                 else:
+                     prefill_elapsed_s = elapsed_s

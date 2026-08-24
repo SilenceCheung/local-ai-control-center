@@ -38,6 +38,7 @@ _PROFILE_DIFF_FIELDS = (
     "recipe_id",
     "target_model",
     "draft_model",
+    "max_context",
     "verify_mode",
     "draft_quant",
     "runtime_block_size",
@@ -194,6 +195,10 @@ def _launch_profile(
         "generation": generation,
         "target_model": target,
         "draft_model": draft,
+        "max_context": (
+            _as_int(_flag_value(command, "--dflash-max-ctx"))
+            if mode == "fast" else int(rt.get("max_context") or 0)
+        ),
         "verify_mode": _flag_value(command, "--verify-mode") if mode == "fast" else None,
         "draft_quant": (_flag_value(command, "--draft-quant") or "engine-default") if mode == "fast" else None,
         "runtime_block_size": _as_int(_flag_value(command, "--block-size")) if mode == "fast" else None,

@@ -1,6 +1,6 @@
 # P0–P2 Production Readiness
 
-更新：2026-08-23 夜（64K 协议改完后复测）。本文区分“代码已实现”和“27B 真机已验收”，不把单次可调用当作生产可用。v0.5.1-agent 已拆 429 口径。生产力签字只认 `docs/AGENT-PRODUCTIVITY-EVIDENCE.md`（本轮 **signed_through=L5**，`v051_eligible=true`，`long_run_signed=true`，L6 3/3；硬 Metal 取消未宣称）。`docs/SOAK-EVIDENCE-2026-08-23.md` 与 08-21 `PRODUCTION-AGENT-VALIDATION.md` 不是生产签名。
+更新：2026-08-24。已落地 production-runtime-hardening：上下文真值/精确准入、协作取消、drain restart、progress watchdog、Prometheus、客户端版本矩阵。生产力历史签字仍以 `docs/AGENT-PRODUCTIVITY-EVIDENCE.md` 为准；本轮没有重跑全套 P0 yard，也没有执行 2h/8h soak，不能借短 smoke 扩大历史签字。
 
 ## 1. 生产目标
 
@@ -35,7 +35,10 @@
 | Claude reasoning / usage / stop reason | 代码完成、自动测试通过 | thinking block、非零输入估算、引擎输出 usage。未裁剪 `length` → `max_tokens`；网关已裁剪 → `end_turn`（避免 Claude 报 64k） |
 | App 活动请求观测与取消 | 代码完成、Swift build 通过 | 每 2 秒刷新；显示 Agent、输入、工具、预算、elapsed、cache |
 | App 错误真相与恢复 | 代码完成、Swift 4/4 通过 | schema 错误显示 endpoint/字段且不冒充离线；健康轮询清旧错误；页面局部错误不污染 Runtime popover |
-| 硬取消 Metal generation | **不宣称** | dflash-mlx 0.1.10 / mlx_lm `ctx.stop()` 只在生成结束后的 finally。cancel API 明确 `hard_cancel=false`。冷 prefill 实测槽空 32s |
+| 协作取消 | **代码完成、短真机通过** | 关闭 upstream + DFlash prefill boundary 检查。72K prompt 在 2048 prefill 取消：gateway 0.04s / engine 8.53s 清空。仍不宣称 Metal interrupt |
+| 上下文精确准入 | **代码完成、真机通过** | tokenizer 262K、running engine 131K → 对外/执行 131K；exact chat template count；超限不占槽且不裁 tool history |
+| Drain / stall recovery | **代码完成、自动测试通过** | 有负载的 restart 等 idle；180s 无进展 × 3 才 Fast→Safe，避免误杀正常 prefill |
+| Prometheus / 版本矩阵 | **代码完成、smoke 通过** | 8080 `/metrics`；四家 P0 本机版本无 drift |
 | 27B Agent soak | 2026-08-23 真机 L0–L5 通过 | `scripts/productivity_matrix.py` → `signed_through=L5`。P0：Claude/`ccb`、Codex、Grok、OpenCode 各 yard 4/4。Codex 首轮因 `role: developer` 撞引擎 404，sanitize 映射后复测通过。硬 Metal 取消仍未宣称 |
 
 ### 当前恢复证据（2026-08-21，提交 `011cd8d`）
@@ -55,7 +58,7 @@
 | 3 | Claude/`ccb` 真实仓库 read→edit→test | **已有**（yard 4/4） | L3 `claude-code` |
 | 4 | Grok 辅助+主任务 + yard | **已有**（yard 4/4） | L3 `grok` |
 | 5 | OpenCode 与 Codex 同一 yard | **已有**（各 4/4；Codex 经 `developer`→`system`） | L3 `opencode` / `codex` |
-| 6 | 取消：queued / prefill / decode 三阶段；10s 内槽空 | **晚间重跑**：queued pass（409）；prefill **slow 45.2s** + `drain_timeout` + 引擎仍忙；decode 槽 8.2s 仍 `engine_busy`。硬 Metal 未宣称 | `AGENT-PRODUCTIVITY-EVIDENCE.md` L5 |
+| 6 | 取消：queued / prefill / decode 三阶段；10s 内槽空 | **新补丁短验收**：prefill 72K/processed 2048 时取消，gateway 0.04s、engine 8.53s 清空。历史完整 L5 仍保留；Metal interrupt 未宣称 | live probe + `AGENT-PRODUCTIVITY-EVIDENCE.md` |
 | 7 | ≥2 小时 / 100 混合 soak | **未做** | — |
 | 8 | L2 缓存压力与回收 | **未做** | — |
 | 9 | 任务完成（一类）：空目录新建文件必须落盘 | **2026-08-23 晚真机 3/3**：`empty_write_py` / `empty_write_html` / `empty_glob_recover`。L3 yard 仍覆盖改已有仓库 | `AGENT-PRODUCTIVITY-EVIDENCE.md` L6 |
@@ -67,6 +70,6 @@
 **当前结论（2026-08-23）**
 
 - 日用协议 + 四家 P0 yard：`signed_through=L5`，`v051_eligible=true`，`long_run_signed=true`（L4=20 次短补全，不是 2 小时 soak）。
-- 硬 Metal 取消、2 小时 soak、L2 压测 **未宣称**。
+- Metal kernel interrupt、2 小时/8 小时 soak、L2 压测 **未宣称**。用户将在线下自行执行 `scripts/soak_production.py --hours 2|8`。
 - 不得把 L5 软取消写成「10 秒硬停」；不得把 L4 写成长期 soak。
 - L6 create-file 类晚间真机 3/3 已签。仍不得把 Metal 软取消或 2h soak 写成已过。

@@ -7,7 +7,7 @@
 - **Native macOS control plane**：原生菜单栏 App + Console，管理模型、配方、缓存、基准与日志。
 - **Agent-ready gateway**：同时兼容 Chat Completions、Responses 和 Anthropic Messages / Tool Use。
 - **Fast / Safe 双模式**：DFlash2 加速不可用时可回退 Target-only，Agent 端点和模型别名不变。
-- **生产力保护**：有界队列、429 背压、请求关联、缓存命中、TTFT、接受率和回退原因均可观测。
+- **生产力保护**：精确上下文准入、有界队列、协作取消、空闲重启、stall 回退、Prometheus、缓存命中与请求关联均可观测。
 
 ## 实机预览
 
@@ -32,7 +32,7 @@ DFlash2 不是替换 Qwen3.8 的另一个聊天模型。Draft 会并行提出一
 | 18,053-token 首次前缀 | 32.36 s prefill | 从未出现过的 20K 级前缀仍然昂贵，DFlash 不会消除冷 prefill |
 | 相同前缀热请求 | 0.198–0.205 s prefill | 恢复约 18K token 后，稳定 system prompt / tool schema 的收益非常明显 |
 
-这些数字是 2026-08-21 P0–P2 加固前的真实能力快照，用于说明性能边界，**不是发布 SLO**。v0.5.1-agent 已拆 429 口径（`local_queue_full` / `local_queue_timeout` / `duplicate_inflight`），排队超时默认 300s。生产力签字只认 [`docs/AGENT-PRODUCTIVITY-EVIDENCE.md`](docs/AGENT-PRODUCTIVITY-EVIDENCE.md)（2026-08-23 真机 **signed_through=L5**，四家 P0 yard 4/4；硬 Metal 取消未宣称）。旧 soak 与 08-21 三客户端报告不作生产签名。见 [`docs/AGENT-CONTRACTS.md`](docs/AGENT-CONTRACTS.md) 与 [`docs/P0-P2-PRODUCTION-READINESS.md`](docs/P0-P2-PRODUCTION-READINESS.md)。
+这些数字是 2026-08-21 的真实能力快照，用于说明性能边界，**不是发布 SLO**。2026-08-24 加固后，网关按真实 chat template 计数；当前 tokenizer 允许 262K、运行引擎配置 131K，所以对 Agent 公布并执行 131K，而不是盲信模型标签。72K prompt 的短 prefill 取消验收为 gateway 0.04s / engine 8.53s 清空，但仍是 cooperative cancel，不是 Metal kernel interrupt。2h/8h soak 留给用户按同一 build 线下执行，当前未宣称通过。见 [`docs/AGENT-COMPATIBILITY.md`](docs/AGENT-COMPATIBILITY.md) 与 [`docs/P0-P2-PRODUCTION-READINESS.md`](docs/P0-P2-PRODUCTION-READINESS.md)。
 
 ## Architecture
 
@@ -82,7 +82,7 @@ bash scripts/install.sh          # venv + 依赖 + 前端构建 + CLI + 可选 l
 |---|---|---|---|
 | 启动全部 | Popover → Start | Overview → Start | `local-ai start` |
 | 停止模型 | Popover → Stop | Overview → Stop | `local-ai stop` |
-| 重启 Runtime | Popover → Restart | Overview → Restart | `local-ai restart`（会动 18080） |
+| 重启 Runtime | Popover → Restart | Overview → Restart | 有任务时先 drain，空闲后再重载 18080 |
 | 只重启网关 | — | — | `local-ai restart-gateway` / `bash scripts/restart_gateway.sh`（8080 only） |
 | 状态 | 菜单栏状态灯 | Overview | `local-ai status` |
 | 快速基准 | Console → Benchmark | Benchmark 页 | `local-ai benchmark` |
@@ -168,6 +168,8 @@ Model    : Qwen3.8-27B-4bit   # 总览 / API 页可改；旧名 qwen3.8-27b-loca
 - **Codex CLI**：`~/.codex/config.toml` 加 `model_providers.local`。Codex 默认 Responses，网关会译成 Chat Completions。
 - **Cline / Roo Code**：选 "OpenAI Compatible" Provider 填三项即可。
 - **Claude Code / CodeG**：`ANTHROPIC_BASE_URL=http://127.0.0.1:8080`（不要加 `/v1`，也不要末尾 `/`），`ANTHROPIC_API_KEY=local`（或 `ANTHROPIC_AUTH_TOKEN=local`），以及 **`CLAUDE_CODE_MAX_OUTPUT_TOKENS=8192`**。不要设 64000——那是 Claude 自己的输出帽，不是 App「最大上下文」。网关提供 `/v1/messages`，并兼容 CLI 把 `?beta=true` 写进路径、以及 `/v1/messages/count_tokens`。模型选当前 alias（如 `Qwen3.8-27B-4bit`）或 `sonnet`。CodeG 会并行打两路流式请求，且会在 user 消息后再跟一段 system；网关会排队并合并 system，否则 dflash 会 404（Claude 显示成 503 重试）。
+
+客户端版本升级后先运行 `.venv/bin/python scripts/check_agent_contracts.py`。长时间稳定性由用户按需运行 `.venv/bin/python scripts/soak_production.py --hours 2` 或 `--hours 8`；脚本不会被安装或构建流程自动触发。
 
 Tool Calling 已真实验证：模型输出标准 `tool_calls` + 合法 JSON 参数 + `finish_reason: "tool_calls"`（Benchmark → Tool Calling Probe 可随时复测）。
 

@@ -18,6 +18,11 @@ runtime:
   draft_model: z-lab/Qwen3.8-27B-DFlash2
   max_context: 131072
   default_max_tokens: 4096
+  context_reserve_tokens: 512
+  hang_watchdog_enabled: true
+  hang_watchdog_stall_s: 180
+  hang_watchdog_failures: 3
+  auto_recover_hung: true
   enable_thinking: true
 dflash:
   enabled: true

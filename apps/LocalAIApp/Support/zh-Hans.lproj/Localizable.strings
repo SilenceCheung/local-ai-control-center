@@ -329,7 +329,7 @@
 "api.budget.clip" = "客户端 %d → 网关 %d";
 "api.finish.budget_exhausted" = "预算用尽 — 不是崩溃。下一回合继续或用 Write 落盘。";
 "api.cancel" = "取消请求";
-"api.cancel.hint" = "只停网关这一轮。冷前缀时 GPU 可能仍跑完这一段，不是 Metal 硬中断。";
+"api.cancel.hint" = "关闭本轮网关与上游连接，DFlash 会在下一个 prefill/decode 边界停止；这是协作取消，不是 Metal 硬中断。";
 "api.cancel.pending" = "网关已接受取消。仍在等引擎跑完当前 prefill 或 decode。";
 "api.curl" = "快速测试";
 
@@ -384,7 +384,7 @@
 "agent.guide.roo" = "Roo Code → OpenAI Compatible。地址 {base}，密钥 {key}，模型 {model}。";
 "agent.guide.grok" = "在 ~/.grok/config.toml 增加本地模型 {model}，地址 {base}，密钥 {key}。网关会把槽让给主任务，而不是短辅助流。";
 "agent.guide.claude_code" = "设置 ANTHROPIC_BASE_URL={base}（不要 /v1，不要末尾斜杠），ANTHROPIC_API_KEY={key}，ANTHROPIC_MODEL={model}，以及 CLAUDE_CODE_MAX_OUTPUT_TOKENS={budget}。CodeG/Claude 会自行追加 /v1/messages?beta=true。对本机不要把 Claude 输出帽设成 64000 — 网关会裁到 {budget}。新建文件类可能走 artifact 时限。只有需要 16384 时才发 X-LocalAI-Profile: deep。创建或改文件必须走 Write/Edit，不要把整份文件只倒在聊天里。空目录的 *.html / *.py nomatch 不是故障，下一步是写文件。";
-"agent.guide.claude_code.note" = "Claude Code「超过 64000 输出 token」是客户端输出帽，不是 App 里的最大上下文（128K）。请指向 8080，并把 CLAUDE_CODE_MAX_OUTPUT_TOKENS 设成上面的预算。把上下文拨到 256K 修不了这条报错。";
+"agent.guide.claude_code.note" = "Claude Code「超过 64000 输出 token」是客户端输出帽，不是当前模型上下文。请指向 8080，并把 CLAUDE_CODE_MAX_OUTPUT_TOKENS 设成上面的预算；网关会另行公布并执行当前 Runtime 的真实上下文。";
 "agents.empty.title" = "没有 Agent 配置";
 "agents.empty.body" = "先启动控制面以加载 Agent 模板。";
 

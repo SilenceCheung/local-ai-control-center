@@ -16,6 +16,7 @@ from pydantic import BaseModel
 from backend.benchmark.engine import job_manager
 from backend.benchmark.prompts import BENCHMARK_PROMPTS
 from backend.core.config import GATEWAY_STATS_PATH, load_config, update_config
+from backend.core.context_window import context_capabilities, validate_context_settings
 from backend.core.state import read_state
 from backend.database.db import benchmark_history, recent_events
 from backend.integrations import agents as agents_mod
@@ -72,6 +73,11 @@ class ModeBody(BaseModel):
     mode: str
 
 
+class DrainRestartBody(BaseModel):
+    mode: str | None = None
+    timeout_s: float = 600.0
+
+
 @router.get("/runtime/status")
 async def runtime_status() -> dict[str, Any]:
     return await runtime_manager.status()
@@ -92,6 +98,20 @@ async def runtime_restart(body: ModeBody | None = None) -> dict[str, Any]:
     return await runtime_manager.restart(body.mode if body else None)
 
 
+@router.post("/runtime/restart-when-idle")
+async def runtime_restart_when_idle(
+    body: DrainRestartBody | None = None,
+) -> dict[str, Any]:
+    spec = body or DrainRestartBody()
+    if spec.mode is not None and spec.mode not in ("safe", "fast"):
+        raise HTTPException(422, "mode must be 'safe' or 'fast'")
+    if spec.timeout_s < 1 or spec.timeout_s > 3600:
+        raise HTTPException(422, "timeout_s must be between 1 and 3600")
+    return await runtime_manager.restart_when_idle(
+        spec.mode, timeout_s=spec.timeout_s,
+    )
+
+
 @router.post("/runtime/mode")
 async def runtime_mode(body: ModeBody) -> dict[str, Any]:
     if body.mode not in ("safe", "fast"):
@@ -102,6 +122,12 @@ async def runtime_mode(body: ModeBody) -> dict[str, Any]:
 @router.get("/runtime/metrics")
 async def runtime_metrics() -> dict[str, Any]:
     return await runtime_manager.provider.metrics()
+
+
+@router.get("/runtime/context-capabilities")
+async def runtime_context_capabilities() -> dict[str, Any]:
+    """Effective versus configured context truth for UI and Agent setup."""
+    return context_capabilities()
 
 
 # ------------------------------------------------------------------ models
@@ -561,6 +587,12 @@ async def settings_put(patch: dict[str, Any]) -> dict[str, Any]:
     if bad:
         raise HTTPException(422, f"unknown config sections: {sorted(bad)}")
     patch = {k: v for k, v in patch.items() if v is not None}
+    runtime_patch = patch.get("runtime") if isinstance(patch.get("runtime"), dict) else None
+    if runtime_patch is not None:
+        try:
+            validate_context_settings(runtime_patch)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(422, str(exc)) from exc
     api_patch = patch.get("api") if isinstance(patch.get("api"), dict) else None
     if api_patch is not None:
         if api_patch.get("alias") is None:

@@ -376,6 +376,46 @@ def test_anthropic_count_tokens(client: TestClient) -> None:
     )
     assert r.status_code == 200, r.text
     assert r.json()["input_tokens"] >= 1
+    assert r.headers["x-localai-token-count-method"] in {
+        "exact_chat_template", "conservative_estimate",
+    }
+
+
+def test_context_rejected_before_upstream(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, captured: dict[str, Any],
+) -> None:
+    from backend.core.context_window import ContextWindowExceeded
+
+    details = {
+        "input_tokens": 950, "output_tokens": 100, "reserve_tokens": 50,
+        "required_tokens": 1100, "available_input_tokens": 850,
+        "effective_context_tokens": 1000, "engine_context_tokens": 1000,
+        "model_context_tokens": 2000, "tokenizer_context_tokens": 2000,
+        "tokenizer_available": True, "target_model": "local", "target_path": "/model",
+        "count_method": "exact_chat_template", "accepted": False,
+        "history_truncated": False, "policy": "min(engine, model, tokenizer)",
+    }
+    monkeypatch.setattr(
+        gw, "admit_request_context",
+        lambda chat: (_ for _ in ()).throw(ContextWindowExceeded(details)),
+    )
+    captured["chat"] = None
+    response = client.post("/v1/chat/completions", json={
+        "model": "local", "messages": [{"role": "user", "content": "large"}],
+        "max_tokens": 100,
+    })
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "context_length_exceeded"
+    assert response.json()["error"]["details"]["history_truncated"] is False
+    assert captured["chat"] is None
+
+
+def test_prometheus_metrics_are_low_cardinality(client: TestClient) -> None:
+    response = client.get("/metrics")
+    assert response.status_code == 200
+    assert "localai_gateway_requests_total" in response.text
+    assert "localai_gateway_context_rejected_total" in response.text
+    assert "prompt_fingerprint" not in response.text
 
 
 def test_anthropic_hello(client: TestClient) -> None:
@@ -624,6 +664,7 @@ def test_nonstream_request_can_be_cancelled_by_request_id(monkeypatch: pytest.Mo
             body = cancelled.json()
             assert body["ok"] is True
             assert body["hard_cancel"] is False
+            assert body["cooperative_cancel"] is True
             assert body["metal_interrupt"] == "absent"
             result = await asyncio.wait_for(pending, timeout=1)
             assert result.status_code == 409

@@ -40,6 +40,125 @@ def test_agent_output_budget_env_override(monkeypatch):
     }) == 10000
 
 
+def test_context_capability_uses_smallest_proven_limit(monkeypatch, tmp_path):
+    from backend.core import context_window as context
+
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "config.json").write_text(json.dumps({
+        "max_position_embeddings": 262144,
+    }))
+    monkeypatch.setattr(context, "resolve_path", lambda _: str(model))
+
+    class Tokenizer:
+        model_max_length = 262144
+
+    context._load_local_tokenizer.cache_clear()
+    monkeypatch.setattr(context, "_load_local_tokenizer", lambda _: Tokenizer())
+    result = context.context_capabilities({
+        "runtime": {
+            "target_model": "org/model", "max_context": 131072,
+            "context_reserve_tokens": 512,
+        },
+    })
+    assert result["effective_context_tokens"] == 131072
+    assert result["model_context_tokens"] == 262144
+
+
+def test_context_admission_never_silently_truncates(monkeypatch):
+    from backend.core import context_window as context
+
+    monkeypatch.setattr(context, "count_chat_tokens", lambda chat, cfg=None: (900, "exact_chat_template"))
+    monkeypatch.setattr(context, "context_capabilities", lambda cfg=None: {
+        "effective_context_tokens": 1000,
+        "engine_context_tokens": 1000,
+        "model_context_tokens": 2000,
+        "tokenizer_context_tokens": 2000,
+        "tokenizer_available": True,
+        "target_model": "local",
+        "target_path": "/model",
+        "reserve_tokens": 50,
+        "policy": "min(engine, model, tokenizer)",
+    })
+    with pytest.raises(context.ContextWindowExceeded) as error:
+        context.admit_request_context({"messages": [], "max_tokens": 100}, {})
+    assert error.value.details["required_tokens"] == 1050
+    assert error.value.details["history_truncated"] is False
+
+
+def test_context_truth_prefers_running_launch_over_pending_config(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from backend.core import context_window as context
+
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "config.json").write_text(json.dumps({
+        "max_position_embeddings": 262144,
+    }))
+    monkeypatch.setattr(context, "resolve_path", lambda _: str(model))
+    monkeypatch.setattr(context, "pid_alive", lambda _: True)
+    monkeypatch.setattr(context, "read_state", lambda: SimpleNamespace(
+        status="running", pid=123, mode="fast",
+        launch_config={"max_context": 131072},
+    ))
+
+    class Tokenizer:
+        model_max_length = 262144
+
+    monkeypatch.setattr(context, "_load_local_tokenizer", lambda _: Tokenizer())
+    result = context.context_capabilities({
+        "runtime": {
+            "target_model": "org/model", "max_context": 262144,
+            "context_reserve_tokens": 512,
+        },
+    })
+    assert result["effective_context_tokens"] == 131072
+    assert result["restart_required_for_context"] is True
+
+
+@pytest.mark.asyncio
+async def test_runtime_watchdog_recovers_only_after_confirmed_stall(monkeypatch):
+    import time
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from backend.runtime.manager import RuntimeManager
+    from backend.core import config as config_module
+
+    manager = RuntimeManager()
+    manager.provider.restart = AsyncMock(return_value={})
+    manager._progress_signature = (7, "prefill", 2048, 0)
+    manager._progress_changed_at = time.monotonic() - 200
+    manager._stall_failures = 2
+    monkeypatch.setattr(config_module, "load_config", lambda: {
+        "runtime": {
+            "hang_watchdog_enabled": True, "hang_watchdog_stall_s": 180,
+            "hang_watchdog_failures": 3, "auto_recover_hung": True,
+        },
+    })
+    metrics = {"available": True, "data": {"current_request": {
+        "request_id": 7, "state": "prefill",
+        "prefill_tokens_processed": 2048, "generated_tokens": 0,
+    }}}
+    await manager._watch_progress(SimpleNamespace(mode="fast"), metrics)
+    manager.provider.restart.assert_awaited_once_with("safe")
+    assert manager._stall_failures == 0
+
+
+def test_context_settings_reject_model_overflow(monkeypatch):
+    from backend.core import context_window as context
+
+    monkeypatch.setattr(context, "context_capabilities", lambda cfg=None: {
+        "model_context_tokens": 131072,
+    })
+    with pytest.raises(ValueError, match="exceeds"):
+        context.validate_context_settings({"max_context": 262144}, {
+            "runtime": {
+                "target_model": "local", "max_context": 131072,
+                "default_max_tokens": 4096, "context_reserve_tokens": 512,
+            },
+        })
+
+
 def test_config_roundtrip(tmp_path, monkeypatch):
     monkeypatch.setattr(cfg_mod, "CONFIG_PATH", tmp_path / "config.yaml")
     cfg = cfg_mod.load_config()

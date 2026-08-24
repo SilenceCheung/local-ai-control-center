@@ -53,6 +53,12 @@ from backend.compat.stream import (
     sse_data_payloads,
 )
 from backend.core.config import GATEWAY_STATS_PATH, LOGS_DIR, load_config
+from backend.core.context_window import (
+    ContextWindowExceeded,
+    admit_request_context,
+    context_capabilities,
+    count_chat_tokens,
+)
 from backend.core.state import pid_alive, read_state
 
 app = FastAPI(title="Local AI Gateway", docs_url=None, redoc_url=None)
@@ -260,6 +266,7 @@ stats: dict[str, Any] = {
         "timeouts_total": 0,
         "duplicates_total": 0,
         "cancelled_total": 0,
+        "context_rejected_total": 0,
         "budget_limited_total": 0,
         "budget_exhausted_total": 0,
         "last_queue_wait_ms": 0.0,
@@ -273,6 +280,7 @@ stats: dict[str, Any] = {
 }
 _inflight: dict[str, dict[str, Any]] = {}
 _upstream_start_tasks: dict[str, asyncio.Task[httpx.Response]] = {}
+_active_upstreams: dict[str, httpx.Response] = {}
 
 
 def _queue_wait_budget_s() -> float:
@@ -321,7 +329,8 @@ def _restore_persisted_observability() -> None:
     old_scheduler = old.get("scheduler") if isinstance(old.get("scheduler"), dict) else {}
     for key in (
         "queued_total", "rejected_total", "timeouts_total", "duplicates_total",
-        "cancelled_total", "budget_limited_total", "budget_exhausted_total",
+        "cancelled_total", "context_rejected_total", "budget_limited_total",
+        "budget_exhausted_total",
     ):
         try:
             stats["scheduler"][key] = max(0, int(old_scheduler.get(key) or 0))
@@ -679,8 +688,63 @@ async def _finish_trace(
     recent = deque(stats.get("recent_requests") or [], maxlen=RECENT_REQUESTS_MAX)
     recent.append(trace)
     stats["recent_requests"] = list(recent)
-    _inflight.pop(str(trace.get("request_id") or ""), None)
+    request_id = str(trace.get("request_id") or "")
+    _inflight.pop(request_id, None)
+    _active_upstreams.pop(request_id, None)
     _flush_stats()
+
+
+async def _admit_context_or_reject(
+    chat: dict[str, Any], trace: dict[str, Any],
+) -> JSONResponse | None:
+    """Apply the active model/runtime context limit before taking the MLX slot."""
+    try:
+        details = admit_request_context(chat)
+    except ContextWindowExceeded as exc:
+        details = exc.details
+        trace.update({
+            "input_tokens": details["input_tokens"],
+            "estimated_input_tokens": details["input_tokens"],
+            "token_count_method": details["count_method"],
+            "effective_context_tokens": details["effective_context_tokens"],
+            "context_required_tokens": details["required_tokens"],
+            "history_truncated": False,
+        })
+        stats["scheduler"]["context_rejected_total"] = int(
+            stats["scheduler"].get("context_rejected_total") or 0
+        ) + 1
+        stats["scheduler"]["last_reject_code"] = "context_length_exceeded"
+        await _finish_trace(
+            trace, status="rejected", error_type="context_length_exceeded",
+        )
+        message = str(exc)
+        if str(trace.get("dialect") or "").startswith("anthropic"):
+            content: dict[str, Any] = {
+                "type": "error",
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": message,
+                    "code": "context_length_exceeded",
+                    "details": details,
+                },
+            }
+        else:
+            content = {"error": {
+                "type": "invalid_request_error",
+                "message": message,
+                "code": "context_length_exceeded",
+                "details": details,
+            }}
+        return JSONResponse(status_code=400, content=content, headers=_trace_headers(trace))
+    trace.update({
+        "input_tokens": details["input_tokens"],
+        "estimated_input_tokens": details["input_tokens"],
+        "token_count_method": details["count_method"],
+        "effective_context_tokens": details["effective_context_tokens"],
+        "context_required_tokens": details["required_tokens"],
+        "history_truncated": False,
+    })
+    return None
 
 
 def _queue_error(exc: AdmissionRejected, trace: dict[str, Any] | None = None) -> JSONResponse:
@@ -758,6 +822,12 @@ def _trace_headers(trace: dict[str, Any] | None) -> dict[str, str]:
         headers["X-LocalAI-Promote-Reason"] = str(trace["promote_reason"])
     if trace.get("finish_class"):
         headers["X-LocalAI-Finish-Class"] = str(trace["finish_class"])
+    if trace.get("effective_context_tokens"):
+        headers["X-LocalAI-Context-Window"] = str(trace["effective_context_tokens"])
+    if trace.get("input_tokens") is not None:
+        headers["X-LocalAI-Input-Tokens"] = str(trace["input_tokens"])
+    if trace.get("token_count_method"):
+        headers["X-LocalAI-Token-Count-Method"] = str(trace["token_count_method"])
     return headers
 
 
@@ -888,6 +958,7 @@ async def gateway_stats() -> dict[str, Any]:
     sched = stats.get("scheduler")
     if isinstance(sched, dict):
         sched["hard_cancel"] = False
+        sched["cooperative_cancel"] = True
         sched["metal_interrupt"] = "absent"
         sched["engine_generation_active"] = engine_busy
         production, artifact, deep, _promote = _token_caps()
@@ -895,6 +966,39 @@ async def gateway_stats() -> dict[str, Any]:
         sched["production_max_tokens"] = production
         sched["deep_max_tokens"] = deep
     return {**stats, "inflight_requests": inflight}
+
+
+@app.get("/metrics")
+async def prometheus_metrics() -> Response:
+    """Low-cardinality Prometheus exposition; never includes prompts or model paths."""
+    sched = stats.get("scheduler") if isinstance(stats.get("scheduler"), dict) else {}
+    lines = [
+        "# HELP localai_gateway_requests_total Requests accepted by the gateway process.",
+        "# TYPE localai_gateway_requests_total counter",
+        f"localai_gateway_requests_total {int(stats.get('requests_total') or 0)}",
+        "# TYPE localai_gateway_errors_total counter",
+        f"localai_gateway_errors_total {int(stats.get('errors_total') or 0)}",
+        "# TYPE localai_gateway_tokens_generated_total counter",
+        f"localai_gateway_tokens_generated_total {int(stats.get('tokens_generated') or 0)}",
+        "# TYPE localai_gateway_requests_active gauge",
+        f"localai_gateway_requests_active {int(stats.get('requests_active') or 0)}",
+        "# TYPE localai_gateway_queue_waiting gauge",
+        f"localai_gateway_queue_waiting {int(sched.get('waiting') or 0)}",
+        "# TYPE localai_gateway_queue_rejected_total counter",
+        f"localai_gateway_queue_rejected_total {int(sched.get('rejected_total') or 0)}",
+        "# TYPE localai_gateway_queue_timeouts_total counter",
+        f"localai_gateway_queue_timeouts_total {int(sched.get('timeouts_total') or 0)}",
+        "# TYPE localai_gateway_cancelled_total counter",
+        f"localai_gateway_cancelled_total {int(sched.get('cancelled_total') or 0)}",
+        "# TYPE localai_gateway_context_rejected_total counter",
+        f"localai_gateway_context_rejected_total {int(sched.get('context_rejected_total') or 0)}",
+        "# TYPE localai_gateway_queue_wait_milliseconds gauge",
+        f"localai_gateway_queue_wait_milliseconds {float(sched.get('last_queue_wait_ms') or 0):.3f}",
+    ]
+    return Response(
+        content="\n".join(lines) + "\n",
+        media_type="text/plain; version=0.0.4; charset=utf-8",
+    )
 
 
 @app.post("/gateway/requests/{request_id}/cancel")
@@ -913,16 +1017,24 @@ async def cancel_gateway_request(request_id: str) -> Response:
     task = _upstream_start_tasks.get(request_id)
     if task is not None and not task.done():
         task.cancel()
+    upstream = _active_upstreams.get(request_id)
+    if upstream is not None:
+        # Closing the transport makes mlx_lm's handler run ctx.stop(). The
+        # pinned DFlash patch observes it at the next prefill chunk boundary.
+        await upstream.aclose()
+        trace["upstream_transport_closed"] = True
     _flush_stats()
     return JSONResponse({
         "ok": True,
         "request_id": request_id,
         "status": trace.get("status"),
         "hard_cancel": False,
+        "cooperative_cancel": True,
         "metal_interrupt": "absent",
         "message": (
-            "Gateway turn cancelled. dflash-mlx 0.1.10 has no public Metal "
-            "interrupt; a cold prefill may keep the GPU busy until that prefix finishes."
+            "Gateway and upstream transport cancelled. The pinned DFlash runtime "
+            "checks ctx.stop() at each prefill chunk and decode boundary; this is "
+            "cooperative cancellation, not a Metal kernel interrupt."
         ),
     })
 
@@ -933,11 +1045,15 @@ async def models(request: Request) -> dict[str, Any]:
     st = read_state()
     cfg = load_config()
     alias = cfg["api"]["alias"]
+    capabilities = context_capabilities(cfg)
+    _production, max_output, _deep, _promote = _token_caps()
     data = [{
         "id": alias,
         "object": "model",
         "created": int(st.started_at or time.time()),
         "owned_by": "local",
+        "context_window": capabilities["effective_context_tokens"],
+        "max_output_tokens": max_output,
     }]
     if st.target_model and st.target_model != alias:
         data.append({
@@ -945,6 +1061,8 @@ async def models(request: Request) -> dict[str, Any]:
             "object": "model",
             "created": int(st.started_at or time.time()),
             "owned_by": "local",
+            "context_window": capabilities["effective_context_tokens"],
+            "max_output_tokens": max_output,
         })
     created = int(st.started_at or time.time())
     seen = {row["id"] for row in data}
@@ -955,6 +1073,8 @@ async def models(request: Request) -> dict[str, Any]:
                 "object": "model",
                 "created": created,
                 "owned_by": "local",
+                "context_window": capabilities["effective_context_tokens"],
+                "max_output_tokens": max_output,
             })
     return {"object": "list", "data": data}
 
@@ -1399,6 +1519,8 @@ async def _begin_engine(
         finally:
             if request_id:
                 _upstream_start_tasks.pop(request_id, None)
+        if request_id:
+            _active_upstreams[request_id] = upstream
         if trace is not None and bool(chat.get("stream")):
             asyncio.create_task(_engine_completion_watchdog(lease, upstream, trace))
         return lease, upstream
@@ -1421,6 +1543,8 @@ async def _handle_chat(request: Request) -> Response:
     chat.pop("_forced_tool", None)
     trace = _new_trace(request, dialect="chat_completions", body=body, chat=chat)
     _apply_request_policy(request, chat, trace)
+    if context_error := await _admit_context_or_reject(chat, trace):
+        return context_error
     _begin_request()
     if duplicate := await _duplicate_response(trace):
         _end_request(error=True)
@@ -1499,6 +1623,8 @@ async def _handle_responses(request: Request) -> Response:
     _ = forced
     trace = _new_trace(request, dialect="responses", body=body, chat=chat)
     _apply_request_policy(request, chat, trace)
+    if context_error := await _admit_context_or_reject(chat, trace):
+        return context_error
     _begin_request()
     if duplicate := await _duplicate_response(trace):
         _end_request(error=True)
@@ -1581,6 +1707,8 @@ async def _handle_messages(request: Request) -> Response:
     chat.pop("_forced_tool", None)
     trace = _new_trace(request, dialect="anthropic_messages", body=body, chat=chat)
     _apply_request_policy(request, chat, trace)
+    if context_error := await _admit_context_or_reject(chat, trace):
+        return context_error
     _begin_request()
     if duplicate := await _duplicate_response(trace):
         _end_request(error=True)
@@ -1669,6 +1797,8 @@ async def completions(request: Request) -> Response:
     if "model" in body:
         body["model"] = _resolve_model_name(body.get("model") if isinstance(body.get("model"), str) else None)
     trace = _new_trace(request, dialect="legacy_completions", body=body, chat=body)
+    if context_error := await _admit_context_or_reject(body, trace):
+        return context_error
     _begin_request()
     url = _upstream_base() + "/v1/completions"
     lease = _EngineLease(trace)
@@ -1714,8 +1844,9 @@ async def anthropic_messages(request: Request) -> Response:
 
 
 def _estimate_input_tokens(body: dict[str, Any]) -> int:
-    blob = json.dumps(body, ensure_ascii=False)
-    return max(1, len(blob) // 4)
+    """Compatibility fallback for malformed/non-chat count-token probes."""
+    blob = json.dumps(body, ensure_ascii=False, separators=(",", ":"), default=str)
+    return max(1, (len(blob.encode("utf-8")) + 2) // 3)
 
 
 @app.post("/v1/messages/count_tokens")
@@ -1726,12 +1857,17 @@ async def anthropic_count_tokens(request: Request) -> Response:
     if err:
         return err
     assert body is not None
-    n = _estimate_input_tokens(body)
+    method = "conservative_estimate"
+    try:
+        chat = messages_to_chat(body)
+        n, method = count_chat_tokens(chat)
+    except (AnthropicCompatError, TypeError, ValueError):
+        n = _estimate_input_tokens(body)
     return JSONResponse({
         "input_tokens": n,
         "cache_creation_input_tokens": 0,
         "cache_read_input_tokens": 0,
-    })
+    }, headers={"X-LocalAI-Token-Count-Method": method})
 
 
 @app.api_route("/api/hello", methods=["GET", "HEAD"])

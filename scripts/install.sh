@@ -32,6 +32,20 @@ fi
 .venv/bin/pip install -q "$DFLASH_MLX_URL" mlx-lm fastapi "uvicorn[standard]" httpx pyyaml psutil pytest pytest-asyncio huggingface_hub
 echo "python deps ok (dflash-mlx ref: $DFLASH_MLX_REF)"
 
+# Upstream checks ctx.stop() during decode but, at the pinned revision, not at
+# prefill progress boundaries. Apply the small reviewed patch idempotently so
+# a cancelled Agent turn releases the single Metal slot after the next chunk.
+DFLASH_PACKAGE_DIR="$(.venv/bin/python -c 'import pathlib,dflash_mlx; print(pathlib.Path(dflash_mlx.__file__).parent.parent)')"
+if patch --dry-run -N -p1 -d "$DFLASH_PACKAGE_DIR" < patches/dflash-mlx-cooperative-cancel.patch >/dev/null 2>&1; then
+  patch -N -p1 -d "$DFLASH_PACKAGE_DIR" < patches/dflash-mlx-cooperative-cancel.patch >/dev/null
+  echo "dflash cooperative-cancel patch applied"
+elif patch --dry-run -R -p1 -d "$DFLASH_PACKAGE_DIR" < patches/dflash-mlx-cooperative-cancel.patch >/dev/null 2>&1; then
+  echo "dflash cooperative-cancel patch already present"
+else
+  echo "error: pinned dflash source no longer matches cooperative-cancel patch" >&2
+  exit 1
+fi
+
 if command -v pnpm >/dev/null 2>&1; then
   (cd frontend && pnpm install --silent && pnpm build >/dev/null)
   echo "frontend built"

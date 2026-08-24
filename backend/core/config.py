@@ -48,6 +48,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "draft_model": "jfan/Qwen3.8-27B-heretic-dflash",
         "max_context": 65536,
         "default_max_tokens": 4096,
+        "context_reserve_tokens": 512,
+        "hang_watchdog_enabled": True,
+        "hang_watchdog_stall_s": 180,
+        "hang_watchdog_failures": 3,
+        "auto_recover_hung": True,
         "enable_thinking": True,  # Qwen3.8 tokenizer default; set False to save tokens
     },
     "dflash": {

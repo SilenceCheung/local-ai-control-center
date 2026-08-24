@@ -22,7 +22,10 @@ Live evidence lives in `docs/AGENT-PRODUCTIVITY-EVIDENCE.md`.
   64000 against this machine. `X-LocalAI-Profile: production` locks the
   ordinary cap. `deep` is opt-in (16384 / 900s).
 - Claude Code’s “exceeded 64000 output tokens” is a **client** cap, not
-  App max context (128K). When the gateway clips a 32k/64k request, engine
+  the active model context. The gateway publishes the proven runtime limit
+  (`min(engine, model, tokenizer)`) and counts the rendered chat template.
+  Oversized turns fail before taking the Metal slot; tool history is never
+  silently truncated. When the gateway clips a 32k/64k output request, engine
   `length` maps to Anthropic `stop_reason=end_turn` (not `max_tokens`) so
   Claude Code does not abort as if it hit 64k. Gateway `finish_class` is
   still `budget_exhausted`.
@@ -49,7 +52,7 @@ Live evidence lives in `docs/AGENT-PRODUCTIVITY-EVIDENCE.md`.
 | Cap people mix up | What it actually is | What to set |
 |---|---|---|
 | Claude “64000 output tokens” | **Client** output cap | `CLAUDE_CODE_MAX_OUTPUT_TOKENS=8192`. Do not use 64000 here. |
-| App 最大上下文 | Engine KV / input window | 128K is fine. Raising it does **not** fix the 64k banner. |
+| App 最大上下文 | Proven Engine KV / input window | Read `/v1/models.context_window`; current recipe is 131072. Raising it does **not** fix the 64k banner. |
 | Settings Agent 单轮输出预算 | Recommended Claude env + create-file artifact ceiling | 4096 still recommends **8192**. Ordinary turns stay 4096. |
 - Concurrency: CodeG may POST a second stream while the first is prefilling.
   The engine lease covers the entire SSE, not just response headers.

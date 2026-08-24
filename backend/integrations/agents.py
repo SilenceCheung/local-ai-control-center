@@ -17,6 +17,7 @@ from typing import Any
 import httpx
 
 from backend.core.config import GATEWAY_STATS_PATH, agent_output_budget, load_config
+from backend.core.context_window import context_capabilities
 
 RECENT_S = 30 * 60
 LONG_INPUT_TOKENS = 2000
@@ -116,6 +117,8 @@ def evidence_for(gateway_name: str, stats: dict[str, Any] | None = None) -> dict
 
 def agent_catalog() -> list[dict[str, Any]]:
     base, alias, key = _base_url(), _alias(), load_config()["api"]["api_key"]
+    context_window = int(context_capabilities()["effective_context_tokens"])
+    output_limit = int(agent_output_budget())
     stats = _gateway_stats()
     seen = _agents_seen(stats)
     now = time.time()
@@ -174,7 +177,8 @@ def agent_catalog() -> list[dict[str, Any]]:
                 "and cannot use a purely local endpoint. P1: shares the OpenCode Chat contract."
             ),
             "verification": verification("cursor", status_of("cursor")),
-            "config": {"base_url": base, "api_key": key, "model": alias},
+            "config": {"base_url": base, "api_key": key, "model": alias,
+                       "context_window": context_window, "max_output_tokens": output_limit},
             **extras("cursor"),
         },
         {
@@ -195,7 +199,8 @@ def agent_catalog() -> list[dict[str, Any]]:
                 'wire_api = "responses"\n\n'
                 f'[profiles.local]\nmodel_provider = "local"\nmodel = "{alias}"'
             ),
-            "config": {"base_url": base, "api_key": key, "model": alias},
+            "config": {"base_url": base, "api_key": key, "model": alias,
+                       "context_window": context_window, "max_output_tokens": output_limit},
             **extras("codex"),
         },
         {
@@ -213,11 +218,15 @@ def agent_catalog() -> list[dict[str, Any]]:
                         "npm": "@ai-sdk/openai-compatible",
                         "name": "Local AI",
                         "options": {"baseURL": base, "apiKey": key},
-                        "models": {alias: {"name": "Qwen3.8 27B (local)"}},
+                        "models": {alias: {
+                            "name": "Qwen3.8 27B (local)",
+                            "limit": {"context": context_window, "output": output_limit},
+                        }},
                     }
                 }
             }, indent=2),
-            "config": {"base_url": base, "api_key": key, "model": alias},
+            "config": {"base_url": base, "api_key": key, "model": alias,
+                       "context_window": context_window, "max_output_tokens": output_limit},
             **extras("opencode"),
         },
         {
@@ -233,7 +242,8 @@ def agent_catalog() -> list[dict[str, Any]]:
                 "P1: shares the OpenCode Chat contract."
             ),
             "verification": verification("cline", status_of("cline")),
-            "config": {"base_url": base, "api_key": key, "model": alias},
+            "config": {"base_url": base, "api_key": key, "model": alias,
+                       "context_window": context_window, "max_output_tokens": output_limit},
             **extras("cline"),
         },
         {
@@ -249,7 +259,8 @@ def agent_catalog() -> list[dict[str, Any]]:
                 "P1: shares the OpenCode Chat contract."
             ),
             "verification": verification("roo-code", status_of("roo-code")),
-            "config": {"base_url": base, "api_key": key, "model": alias},
+            "config": {"base_url": base, "api_key": key, "model": alias,
+                       "context_window": context_window, "max_output_tokens": output_limit},
             **extras("roo-code"),
         },
         {
@@ -269,10 +280,12 @@ def agent_catalog() -> list[dict[str, Any]]:
                 f'[model.local-qwen]\nmodel = "{alias}"\nbase_url = "{base}"\n'
                 f'name = "Local Qwen3.8 27B DFlash2"\nenv_key = "LOCAL_AI_KEY"\n'
                 'api_backend = "chat_completions"\ntemperature = 0.0\n'
-                'max_completion_tokens = 4096\ncontext_window = 65536\n'
+                f'max_completion_tokens = {min(4096, output_limit)}\n'
+                f'context_window = {context_window}\n'
                 'stream_tool_calls = true'
             ),
-            "config": {"base_url": base, "api_key": key, "model": alias},
+            "config": {"base_url": base, "api_key": key, "model": alias,
+                       "context_window": context_window, "max_output_tokens": output_limit},
             **extras("grok"),
         },
         {
@@ -302,7 +315,8 @@ def agent_catalog() -> list[dict[str, Any]]:
                 f"export ANTHROPIC_MODEL={alias}\n"
                 f"export CLAUDE_CODE_MAX_OUTPUT_TOKENS={agent_output_budget()}"
             ),
-            "config": {"base_url": _origin(), "api_key": key, "model": alias},
+            "config": {"base_url": _origin(), "api_key": key, "model": alias,
+                       "context_window": context_window, "max_output_tokens": output_limit},
             **extras("claude-code"),
         },
     ]

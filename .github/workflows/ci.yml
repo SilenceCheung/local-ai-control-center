@@ -25,6 +25,9 @@ jobs:
           fastapi httpx pyyaml psutil pytest pytest-asyncio
           huggingface_hub tqdm
 
+      - name: Initialize test database
+        run: python -c "from backend.database.db import init_db; init_db()"
+
       - name: Python tests
         run: python -m pytest -q backend/tests
 

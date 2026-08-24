@@ -1,273 +1,369 @@
-# Local AI Control Center
+# Local AI Control Center — Qwen3.8 + DFlash2 Agent Gateway for macOS
 
-在 Apple Silicon 上，把 **Qwen3.8-27B + DFlash2** 变成可观测、可回退、可长期接入 Agent 的本地推理服务。
+[![CI](https://github.com/SilenceCheung/local-ai-control-center/actions/workflows/ci.yml/badge.svg)](https://github.com/SilenceCheung/local-ai-control-center/actions/workflows/ci.yml)
+![macOS 15+](https://img.shields.io/badge/macOS-15%2B-111111?logo=apple)
+![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-native-111111?logo=apple)
+![Python 3.11–3.13](https://img.shields.io/badge/Python-3.11%E2%80%933.13-3776AB?logo=python&logoColor=white)
+![Swift 6](https://img.shields.io/badge/Swift-6-F05138?logo=swift&logoColor=white)
 
-打开菜单栏 **Local AI.app**（或浏览器 <http://127.0.0.1:8787>）→ 点击 Start → Claude Code、OpenCode、Codex、Grok Build 等 Agent 直接使用本地模型。不需要记启动命令，也不需要手动加载 Draft。
+**Run Qwen3.8 27B locally on Apple Silicon with MLX, DFlash2 speculative decoding, and one observable gateway for OpenAI- and Anthropic-compatible coding agents.**
 
-- **Native macOS control plane**：原生菜单栏 App + Console，管理模型、配方、缓存、基准与日志。
-- **Agent-ready gateway**：同时兼容 Chat Completions、Responses 和 Anthropic Messages / Tool Use。
-- **Fast / Safe 双模式**：DFlash2 加速不可用时可回退 Target-only，Agent 端点和模型别名不变。
-- **生产力保护**：精确上下文准入、有界队列、协作取消、空闲重启、stall 回退、Prometheus、缓存命中与请求关联均可观测。
-- **长任务控制面**：可选任务 ID、持久检查点、显式续跑、验收门禁和非流式幂等重放；模型自然停笔不再等同于项目完成。
+在 Apple Silicon Mac 上，把 **Qwen3.8-27B + DFlash2** 变成可观测、可回退、可持续接入 Agent 的本地推理服务。原生菜单栏 App 负责模型、缓存、基准、日志和运行配方；Claude Code、Codex CLI、OpenCode、Grok Build、Cursor、Cline、Roo Code 等工具统一连接同一个本地地址。
 
-## 实机预览
+[5 分钟启动](#5-分钟启动) · [接入 Agent](#接入-agent) · [实机性能](#实机性能不只看峰值) · [架构](#架构) · [生产边界](#当前生产边界) · [完整文档](#文档导航)
 
-![Local AI Control Center 在 M5 Max 上运行 Qwen3.8-27B 与 DFlash2](docs/images/m5-max-overview.png)
+> 当前以源码安装为主，尚未提供签名后的 GitHub Release。模型权重不会打包进 App，也不会上传到项目服务器。
 
-*M5 Max 128GB 实机快照：Qwen3.8-27B MLX 4-bit + z-lab DFlash2，统一展示 Runtime、投机解码、API 和 Agent 连接状态。*
+## 为什么做这个项目
 
-![DFlash2 配方、接受率与生成速度实机界面](docs/images/m5-max-dflash2.png)
+在 Mac 上跑通一个 MLX 模型并不难。难的是让代码 Agent 在长上下文、多轮工具调用、取消、重试和并发请求下仍能稳定工作。
 
-*DFlash2 页面会同时显示正在运行的配方、Draft checkpoint、接受率、生成速度和回退次数，避免“界面已选择、后端未激活”的假快状态。*
+Local AI Control Center 补齐的是模型服务器与生产力工具之间的这一层：
 
-## Qwen3.8 + DFlash2 能带来什么
+- **一个稳定端点**：Chat Completions、Responses、Anthropic Messages / Tool Use 共用 `127.0.0.1:8080`。
+- **Fast / Safe 双模式**：Fast 使用 Qwen3.8 Target + DFlash Draft；Draft 不可用时可回退 Target-only，Agent 无需改地址。
+- **长任务保护**：真实 chat template 计数、有界队列、输出预算、上下文压缩信号、协作取消、stall 检测与持久任务检查点。
+- **看得见的运行状态**：明确展示实际 Target、Draft、配方、接受率、TTFT、prefill、缓存命中、请求阶段和回退次数。
+- **本地优先**：API、控制面和推理 Runtime 只监听 `127.0.0.1`；默认不保存 prompt，不发送遥测。
 
-DFlash2 不是替换 Qwen3.8 的另一个聊天模型。Draft 会并行提出一块候选 token，Target 负责验证；接受率足够高时，一次 Target 周期可以确认多个 token，从而提高解码吞吐，同时仍由 Target 决定最终输出。
+## 先选你的使用路径
 
-在这台 **M5 Max 128GB** 上，官方 4-bit 配方曾观察到约 **53–96 tok/s** 的 DFlash 解码区间；下面这组 UI 快照记录为 **87.2 tok/s、78.1% 接受率、0.40 s TTFT**。因此“接近 100 tok/s”是高接受率、热缓存请求中可以观察到的上沿，不是所有提示词、上下文和 Agent 回合的保底速度。
+| 你是谁 | 最短路径 | 建议先看 |
+|---|---|---|
+| 第一次部署本地模型 | 安装 → 打开 App → Rescan → Start | [5 分钟启动](#5-分钟启动) |
+| 想给 Agent 换成本地模型 | 复制 Base URL、Key、Model | [接入 Agent](#接入-agent) |
+| 调优 Qwen3.8 / DFlash2 | 确认运行配方 → DFlash A/B → Auto Tune | [Fast Mode](#dflash2-fast-mode) |
+| 长期做大型工程 | 64K 日用窗口 → 49K 压缩 → 任务检查点 | [上下文与长任务](#上下文与长任务) |
+| 维护或审计网关 | 协议契约 → 生产门禁 → soak | [文档导航](#文档导航) |
 
-| 实机信号 | 观察结果 | 对实际 Agent 工作的意义 |
+## 实机界面
+
+![Local AI Control Center running Qwen3.8 27B with DFlash2 on an M5 Max](docs/images/m5-max-overview.png)
+
+*M5 Max 128GB 实机：Runtime、投机解码、API 和 Agent 连接状态集中在一个原生 macOS 控制台。*
+
+![DFlash2 recipe, acceptance rate and generation speed](docs/images/m5-max-dflash2.png)
+
+*DFlash 页面显示正在运行的配方和真实 Draft checkpoint，避免“界面选中了、后端没有激活”的假快状态。*
+
+## 5 分钟启动
+
+### 需要什么
+
+- Apple Silicon Mac，macOS 15 或更高版本
+- Python 3.11–3.13；推荐 Homebrew Python 3.12
+- Xcode Command Line Tools（构建原生 App）
+- Node.js + pnpm 或 npm（构建 Web Dashboard；没有时安装器会保留 API-only 模式）
+- 一个兼容 MLX 的 Target 模型；Fast 模式还需要匹配的 DFlash Draft
+
+### 1. 安装
+
+```bash
+git clone https://github.com/SilenceCheung/local-ai-control-center.git ~/AI/local-ai-control-center
+cd ~/AI/local-ai-control-center
+bash scripts/install.sh
+```
+
+项目建议放在 `~/AI/` 或其他非 TCC 保护目录。放在 `~/Desktop`、`~/Documents` 下时，macOS 可能阻止 launchd 读取项目文件并产生 `exit 78`。
+
+安装器会：
+
+- 创建 `.venv` 并安装固定版本的 `dflash-mlx`、`mlx-lm` 和网关依赖；
+- 构建 Web Dashboard；
+- 安装 `local-ai` CLI；
+- 从 `config/config.example.yaml` 创建仅供本机使用的 `config/config.yaml`；
+- 询问是否安装 launchd 服务。
+
+它不会修改 LM Studio、Ollama、系统 Python、Agent 配置或已有模型文件。
+
+### 2. 构建并打开原生 App
+
+```bash
+cd ~/AI/local-ai-control-center
+bash scripts/build_app.sh
+open "dist/Local AI.app"
+```
+
+开发构建为 ad-hoc 签名，首次打开可能需要右键选择“打开”。Developer ID、公证和发布门禁见 [`docs/DISTRIBUTION-STRATEGY.md`](docs/DISTRIBUTION-STRATEGY.md)。
+
+### 3. 选择模型并启动
+
+1. 在 **Models** 里选择模型目录并点击 **Rescan**；默认扫描 `~/.lmstudio/models` 和 Hugging Face cache。
+2. 把已安装的 MLX 模型设为 **Target**；需要投机解码时再选择匹配的 **Draft**。
+3. 在 **Runtime** 选择 Safe 或 Fast，点击 **Start**。
+4. 等到 Overview 同时显示 Runtime、HTTP 和模型身份正常，再接入 Agent。
+
+Web 控制台：<http://127.0.0.1:8787>
+
+## 接入 Agent
+
+所有 OpenAI-compatible 工具先使用这三项：
+
+```text
+Base URL : http://127.0.0.1:8080/v1
+API Key  : local
+Model    : Qwen3.8-27B-4bit
+```
+
+`Model` 是公开 alias，不是固定写死的模型名。切换 Target 后，默认会自动变成对应 alias（例如 `Qwen3.8-27B-8bit`）；以 App 的 **Overview / API** 页面显示为准。
+
+### 兼容性矩阵
+
+| Agent / 客户端 | 协议 | 配置入口 | 验证口径 |
+|---|---|---|---|
+| Claude Code / CodeG | Anthropic Messages + Tool Use | Base URL 不带 `/v1` | P0 真实仓库任务门禁 |
+| Codex CLI | OpenAI Responses | `wire_api = "responses"` | P0 真实仓库任务门禁 |
+| OpenCode | OpenAI Chat Completions | `@ai-sdk/openai-compatible` | P0 流式工具调用门禁 |
+| Grok Build | Chat Completions / Responses | 自定义本地模型 | P0 主请求 + 辅助流调度门禁 |
+| Cursor / Cline / Roo Code | OpenAI Chat Completions | OpenAI Compatible | P1，共用 OpenCode 协议契约 |
+
+最新一次记录的 P0 生产力矩阵包含 Claude Code、Codex CLI、OpenCode 和 Grok Build 的“读文件 → 修改 → 测试 → referee 验收”，不是只发一个 `hi`。结果和限制见 [`docs/AGENT-PRODUCTIVITY-EVIDENCE.md`](docs/AGENT-PRODUCTIVITY-EVIDENCE.md)。客户端升级后应重新运行协议门禁，不把旧版本结果当永久兼容承诺。
+
+### Claude Code / Claude CLI
+
+```bash
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8080
+export ANTHROPIC_API_KEY=local
+export ANTHROPIC_MODEL=Qwen3.8-27B-4bit
+export CLAUDE_CODE_AUTO_COMPACT_WINDOW=65536
+export CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=75
+export CLAUDE_CODE_MAX_OUTPUT_TOKENS=8192
+```
+
+不要在 `ANTHROPIC_BASE_URL` 后加 `/v1` 或结尾 `/`。`CLAUDE_CODE_MAX_OUTPUT_TOKENS` 是单轮输出帽，不是模型上下文；本项目建议日用上下文为 65,536 tokens，物理上限由当前 Runtime、模型和 tokenizer 共同决定。
+
+### Codex CLI
+
+```toml
+[model_providers.local]
+name = "Local AI"
+base_url = "http://127.0.0.1:8080/v1"
+env_key = "LOCAL_AI_KEY"
+wire_api = "responses"
+
+[profiles.local]
+model_provider = "local"
+model = "Qwen3.8-27B-4bit"
+model_context_window = 65536
+model_auto_compact_token_limit = 49152
+```
+
+```bash
+export LOCAL_AI_KEY=local
+codex --profile local
+```
+
+### OpenCode、Grok Build、Cursor、Cline 和 Roo Code
+
+App 的 **Agent** 页面会按当前 alias、上下文和输出预算生成可复制配置，并提供真实连接测试。不要从 README 复制过期的模型名；切换 4-bit / 8-bit Target 后重新复制一次即可。
+
+## 实机性能：不只看峰值
+
+DFlash2 不会替换 Target，也不会改变最终由 Target 验证输出的事实。Draft 一次提出一块候选 token；接受率足够高时，一个 Target 周期可以确认多个 token，从而提高解码吞吐。
+
+在 **M5 Max 128GB**、官方 Qwen3.8-27B MLX 4-bit + `z-lab/Qwen3.8-27B-DFlash2` 配方上，2026-08-21 记录到：
+
+| 场景 | 实测 | 应该如何理解 |
 |---|---:|---|
-| DFlash UI 快照 | 87.2 tok/s · 78.1% 接受率 | 说明官方 Qwen3.8 + DFlash2 配方确实参与解码，而不是只加载 Target |
-| Grok Build 代码任务 | 52.9–66.5 tok/s · 约 69–80% 接受率 | 真实多轮工具调用通常低于短提示峰值，但可持续完成读、改、测闭环 |
-| 18,053-token 首次前缀 | 32.36 s prefill | 从未出现过的 20K 级前缀仍然昂贵，DFlash 不会消除冷 prefill |
-| 相同前缀热请求 | 0.198–0.205 s prefill | 恢复约 18K token 后，稳定 system prompt / tool schema 的收益非常明显 |
+| DFlash UI 快照 | 87.2 tok/s · 78.1% 接受率 · 0.40s TTFT | 高接受率、热状态下可接近 100 tok/s，但不是保底速度 |
+| Grok Build 代码任务 | 52.9–66.5 tok/s · 约 69–80% 接受率 | 多轮工具调用通常低于短提示峰值 |
+| 18,053-token 冷前缀 | 32.36s prefill | DFlash 加速 decode，不会消除第一次长前缀 prefill |
+| 相同前缀热请求 | 0.198–0.205s prefill | 稳定 system prompt 和 tool schema 能显著受益于前缀缓存 |
 
-这些数字是 2026-08-21 的真实能力快照，用于说明性能边界，**不是发布 SLO**。2026-08-24 加固后，网关按真实 chat template 计数；当前 tokenizer 允许 262K、运行引擎配置 131K，但对 Agent 公布 64K 日用建议窗口、49K 压缩阈值，并单独保留 131K 物理硬限。72K prompt 的短 prefill 取消验收为 gateway 0.04s / engine 8.53s 清空，但仍是 cooperative cancel，不是 Metal kernel interrupt。2h/8h soak 留给用户按同一 build 线下执行，当前未宣称通过。见 [`docs/AGENT-COMPATIBILITY.md`](docs/AGENT-COMPATIBILITY.md) 与 [`docs/P0-P2-PRODUCTION-READINESS.md`](docs/P0-P2-PRODUCTION-READINESS.md)。
+这些是单机能力快照，**不是发布 SLO，也不是对所有 prompt 的“100 tok/s”承诺**。性能取决于量化、上下文、Draft 接受率、温度、内存压力和缓存冷热。切换 8-bit Target 后应重新做 Safe / Fast A/B，不能沿用 4-bit 的速度结论。
 
-## Architecture
+## DFlash2 Fast Mode
 
-```
-Local AI.app (菜单栏) ─┐
-Browser ───────────────┼──► React Dashboard (静态 SPA)
-                       │          │
-                       ▼          ▼
-              Control Backend  · FastAPI · 127.0.0.1:8787
-              (Runtime Manager / Model Registry / Benchmark / Monitoring / launchd)
-                          │ 管理（跨进程状态文件 data/runtime_state.json）
-                          ▼
-Agents ───────► Inference Gateway · FastAPI · 127.0.0.1:8080/v1
-(Cursor/OpenCode/…)       │ 反向代理 + 别名重写 + 统计
-                          ▼
-              Inference Runtime · 127.0.0.1:18080（仅内部）
-              FAST  = dflash serve   (Qwen3.8 Target + DFlash Draft 投机解码)
-              SAFE  = mlx_lm server  (仅 Target)
-```
-
-三个进程完全隔离：**管理后台崩溃不影响模型 API；模型重启不影响后台；模式切换对 Agent 透明**（公共端口与模型别名永不变化）。
-
-## 推荐模型配方
+默认公开配方：
 
 | 角色 | 模型 | 说明 |
 |---|---|---|
-| Target | `lmstudio-community/Qwen3.8-27B-MLX-4bit` | 官方 Qwen3.8-27B · MLX 4-bit · 131K 物理上限，Agent 日用建议 64K / 49K 压缩 |
-| Draft | `z-lab/Qwen3.8-27B-DFlash2` | 官方配套 DFlash2 · `w4:gs64` · checkpoint block size 8 |
-| 可选配方 | `McG-221/...8Bit` + `jfan/...heretic-dflash` | Heretic 8-bit Target + DFlash 1 Draft，适合独立 A/B，不代表官方配方性能 |
+| Target | `lmstudio-community/Qwen3.8-27B-MLX-4bit` | 默认 4-bit Target；可在 Models 页换成其他兼容 MLX Target |
+| Draft | `z-lab/Qwen3.8-27B-DFlash2` | DFlash2 Draft，`w4:gs64`，checkpoint block size 8 |
+| Safe fallback | 当前 Target | 不加载 Draft，Agent 地址和 alias 不变 |
 
-模型从 **LM Studio 库目录**（默认 `~/.lmstudio/models/{org}/{name}`）原地引用，不移动、不改名。额外扫描 `~/.cache/huggingface/hub`，但**新下载不会写到 HF 缓存**。换库目录必须在 Models / Settings 里手动选取。Models 页「发现」可搜 Hugging Face，仅 MLX 可下载；「下载」页只管理本 App 发起的任务（同时只跑一个，可暂停续传），不会把其他软件留下的 `.part` 冒充为本 App 的“已暂停”。外部软件完成的模型通过模型库 Rescan 识别；旧账本会自动与磁盘完成态对账。从下载列表移除只删任务记录；清理残片只删 `.part`；整目录删除只在「已安装」页并需二次确认。架构不锁定这两个模型：已安装列表可将任何 MLX 兼容模型设为 Target。
+项目也保留 Heretic 8-bit + DFlash 1 配方用于独立 A/B。8-bit Target 需要更多统一内存，且不应直接套用 4-bit 的吞吐、缓存和内存结论。
 
-## Install
+确认“真的启用了加速”时，同时检查：
+
+- `mode_used=dflash`；
+- 正确的 Target、Draft 与 `draft_quant`；
+- 接受率、每周期 token、TTFT、physical/restored prefill；
+- fallback、stall 和内存压力。
+
+Benchmark 提供 **Quick**、**DFlash A/B**、**Auto Tune** 和 **Tool Calling Probe**。A/B 会用同一 prompt 比较 Safe 与 Fast，避免拿不同上下文和不同缓存状态硬拼加速比。
+
+## 上下文与长任务
+
+当前 Qwen3.8 配方的上下文不是一个单独数字：
+
+| 层级 | 当前默认 | 用途 |
+|---|---:|---|
+| Agent 日用建议窗口 | 65,536 | 对客户端公开，让日常工具循环留出余量 |
+| 建议压缩点 | 49,152 | 触发 compaction 信号，避免每轮都变成超长冷 prefill |
+| Engine 物理上限 | 131,072 | 由运行引擎、Target 和 tokenizer 最小值决定 |
+| 默认单轮输出 | 4,096 | 普通生产回合 |
+| 文件生成预算 | 8,192 | 工具型 artifact 回合；一次可升级到 16,384 deep profile |
+
+网关按渲染后的 chat template 计数；超过物理上限的请求在占用 Metal 槽位前被拒绝，不会静默删除工具历史。
+
+大型工程可选用 `X-LocalAI-Task-ID`：任务检查点把模型自然停笔、预算耗尽、取消和真正完成分开记录；只有显式验收条件通过后才进入 `completed`。非流式重试还可使用 `X-LocalAI-Idempotency-Key`，避免不确定的副作用回合被悄悄重复执行。完整契约见 [`docs/TASK-SUPERVISOR.md`](docs/TASK-SUPERVISOR.md)。
+
+## 架构
+
+```text
+Local AI.app ─┐
+Browser ──────┼──► Control Backend · FastAPI · 127.0.0.1:8787
+              │         │ Runtime / Models / Benchmark / Monitoring
+              │         ▼
+Agents ───────┴──► Inference Gateway · 127.0.0.1:8080/v1
+                        │ Protocol translation / Queue / Context / Tasks
+                        ▼
+                 Inference Runtime · 127.0.0.1:18080
+                 FAST = dflash serve · Target + Draft
+                 SAFE = mlx_lm server · Target only
+```
+
+控制面、网关和 Runtime 三个进程隔离：控制面异常不直接终止正在运行的模型 API；Runtime 重载不改变 Agent 的公共端口；Safe / Fast 切换不要求每个 Agent 重新配置地址。
+
+## 日常操作
+
+| 操作 | App / Web | CLI |
+|---|---|---|
+| 启动 | Popover / Overview → Start | `local-ai start` |
+| 停止模型 | Popover / Overview → Stop | `local-ai stop` |
+| 只重启网关 | — | `local-ai restart-gateway` |
+| 状态 | Overview | `local-ai status` |
+| 基准 | Benchmark | `local-ai benchmark` |
+| 日志 | Logs | `local-ai logs` |
+| 打开控制台 | Popover → Console | `local-ai open` |
+| 打开 App | — | `local-ai app` |
+
+App 生命周期默认行为：打开 App 会拉起控制面和网关，但不会自动加载 27B；Stop 只卸载模型；关闭 Console 不退出菜单栏 App；默认 Quit 会停止控制面、网关和 Runtime。需要 Agent 在退出菜单栏后继续工作时，可在 Settings 打开“退出后保持 API”。
+
+## 模型与下载安全
+
+- 默认从 `~/.lmstudio/models/{org}/{name}` 原地引用模型，不移动、不改名。
+- 额外扫描 Hugging Face cache，但新下载默认写入所选模型库。
+- **Downloads** 只管理本 App 发起的任务；外部软件下载完成后使用 Rescan 识别。
+- “从列表移除”只清理任务记录；“清理残片”只删除 `.part`；删除整个模型目录只能在 Installed 页面二次确认。
+- Runtime 正在使用的 Target 或 Draft 不允许直接删除。
+
+## 可观测性与故障处理
+
+- 请求状态：queued、prefill、decode、streaming、cancelled、completed；支持按 request ID 取消。
+- 调度状态：单 MLX 槽位、有界队列、429 原因、`Retry-After`、重复请求去重。
+- 性能状态：TTFT、prefill、decode tok/s、DFlash 接受率、cache WARM/COLD、fallback。
+- 系统状态：统一内存、RSS、Swap、内存压力、CPU；macOS 没有可靠公开 GPU 利用率接口，因此不伪造 GPU 百分比。
+- 日志默认不记录 prompt 正文；可按 Runtime / API / Backend / Benchmark 搜索和过滤。
+
+## 当前生产边界
+
+这是面向单机开发者的本地 Agent Runtime，不是多租户推理集群。当前边界必须明确：
+
+- 只有一个 MLX 推理槽位；并发通过有界排队和快速 429 保护，不靠无限堆请求。
+- 取消是 cooperative cancel。排队请求可立即释放；长 prefill / Metal kernel 不是可硬中断的远程云 GPU 作业。
+- P0 客户端的真实仓库任务门禁已记录；客户端升级后仍需重新验证协议。
+- 当前 build 尚未签署完整 2 小时 / 8 小时生产 soak，README 不宣称长时间稳定性已经通过。
+- Developer ID、公证和 staple 是发布包门禁；普通 `build_app.sh` 产物不能当正式发行包。
+
+## 验证与测试
 
 ```bash
+# Python 网关与控制面
+.venv/bin/python -m pytest -q backend/tests
+
+# Agent 协议漂移
+.venv/bin/python scripts/check_agent_contracts.py
+
+# 前端
+cd frontend && pnpm exec vitest run
+
+# 原生 App
+bash scripts/test_swift.sh
+
+# 用户自行执行的长时间 soak
+.venv/bin/python scripts/soak_production.py --hours 2
+.venv/bin/python scripts/soak_production.py --hours 8
+```
+
+Soak 只有在相同 commit、alias、模型、上下文和 Runtime 身份下持续达到目标时长并通过三协议轮次、语义、健康、队列收敛检查，才构成长时间运行证据。
+
+## 常见问题
+
+<details>
+<summary><strong>它是 LM Studio 或 Ollama 的替代品吗？</strong></summary>
+
+不是。项目可以直接扫描 LM Studio 模型目录，但自己的职责是 macOS 控制面、DFlash / MLX Runtime 和 Agent 协议网关。它不会修改 LM Studio 或 Ollama。
+</details>
+
+<details>
+<summary><strong>为什么长上下文第一次响应仍然慢？</strong></summary>
+
+DFlash2 主要加速 decode。第一次出现的 20K、50K 甚至更长前缀仍要 prefill；稳定的 system prompt 和 tool schema 在热缓存后才会明显变快。长期任务应在建议阈值压缩，而不是一直把完整历史原样带入。
+</details>
+
+<details>
+<summary><strong>为什么会看到 429 Rate limit？</strong></summary>
+
+本地只有一个 Metal 推理槽位。429 通常表示已有请求占用槽位且等待队列已满或超时，是防止 Agent 重试风暴和内存失控的保护，不是外部云额度。先看 API 页面里的活动请求、队列和 `Retry-After`。
+</details>
+
+<details>
+<summary><strong>8-bit Qwen3.8 可以直接切换吗？</strong></summary>
+
+可以把兼容 MLX 的 8-bit 模型设为 Target；公开 alias 会随 Target 更新。但内存、prefill、吞吐与 Draft 接受率都要重新基准。不要把 4-bit 的 87.2 tok/s 快照当成 8-bit 的结果。
+</details>
+
+<details>
+<summary><strong>DFlash2 能保证 100 tok/s 吗？</strong></summary>
+
+不能。接近 100 tok/s 是特定 M5 Max、4-bit 配方、高接受率和热状态下观察到的上沿。真实 Agent 回合还受冷 prefill、上下文、工具 schema、内存压力和采样参数影响。
+</details>
+
+## 排错速查
+
+| 症状 | 优先处理 |
+|---|---|
+| API 503 | Runtime 未运行或正在重载；先看响应里的 `how_to_fix`，再 Start |
+| launchd `exit 78` | 把项目移出 Desktop / Documents，重新安装服务 |
+| Fast 反复回退 | 检查 Target / Draft / quant 身份，运行 DFlash A/B |
+| 429 重试 | 检查活动请求与队列；不要盲目调大 `MAX_QUEUE` |
+| Agent 长时间无输出 | 区分 queued、prefill、decode；冷长前缀不是 decode 卡死 |
+| 设置未生效 | 查看 `Restart required`，在空闲后重载 Runtime |
+| 菜单栏没有图标 | 用 `bash scripts/build_app.sh` 后运行 `local-ai app` |
+
+## 文档导航
+
+| 文档 | 适合解决什么问题 |
+|---|---|
+| [`docs/AGENT-COMPATIBILITY.md`](docs/AGENT-COMPATIBILITY.md) | 三种协议、上下文、预算和客户端兼容口径 |
+| [`docs/AGENT-CONTRACTS.md`](docs/AGENT-CONTRACTS.md) | Claude / Codex / Grok / OpenCode 的具体 wire contract |
+| [`docs/AGENT-PRODUCTIVITY-EVIDENCE.md`](docs/AGENT-PRODUCTIVITY-EVIDENCE.md) | 真实仓库任务门禁与当前证据 |
+| [`docs/TASK-SUPERVISOR.md`](docs/TASK-SUPERVISOR.md) | 长任务、检查点、恢复、幂等与验收 |
+| [`docs/LONG-HORIZON-AGENT-RUNTIME.md`](docs/LONG-HORIZON-AGENT-RUNTIME.md) | 大型工程持续运行设计 |
+| [`docs/P0-P2-PRODUCTION-READINESS.md`](docs/P0-P2-PRODUCTION-READINESS.md) | 生产准备度、已完成项和未完成边界 |
+| [`docs/DISTRIBUTION-STRATEGY.md`](docs/DISTRIBUTION-STRATEGY.md) | Developer ID 主线与 App Store 架构支线 |
+| [`docs/HANDOVER-CODEX.md`](docs/HANDOVER-CODEX.md) | 最新交接、运行状态与后续开发入口 |
+
+## 更新与卸载
+
+```bash
+# 更新
 cd ~/AI/local-ai-control-center
-bash scripts/install.sh          # venv + 依赖 + 前端构建 + CLI + 可选 launchd
-```
+git pull
+bash scripts/install.sh
+bash scripts/build_app.sh   # 需要新版原生 App 时执行
 
-首次安装会从 `config/config.example.yaml` 创建本机 `config/config.yaml`。后者包含当前模型、目录和 UI 偏好，属于本地运行状态，默认不提交到 Git。
-
-> 项目必须位于 `~/AI/`（或其他非 TCC 保护目录）。放在 `~/Desktop` / `~/Documents` 下 launchd 服务会被 macOS 权限拦截（exit 78）。
-
-## Start / Stop
-
-| 操作 | 菜单栏 App | Web | CLI |
-|---|---|---|---|
-| 启动全部 | Popover → Start | Overview → Start | `local-ai start` |
-| 停止模型 | Popover → Stop | Overview → Stop | `local-ai stop` |
-| 重启 Runtime | Popover → Restart | Overview → Restart | 有任务时先 drain，空闲后再重载 18080 |
-| 只重启网关 | — | — | `local-ai restart-gateway` / `bash scripts/restart_gateway.sh`（8080 only） |
-| 状态 | 菜单栏状态灯 | Overview | `local-ai status` |
-| 快速基准 | Console → Benchmark | Benchmark 页 | `local-ai benchmark` |
-| 日志 | Console → Logs | Logs 页 | `local-ai logs` |
-| 打开后台 | Popover → Dashboard | — | `local-ai open` |
-| 打开 App | — | — | `local-ai app` |
-
-- Web UI：**http://127.0.0.1:8787**
-- 模型 API：**http://127.0.0.1:8080/v1** · API Key `local` · Model 默认 **`Qwen3.8-27B-4bit`**（随主模型自动命名，可手动锁定）
-
-## macOS 应用（菜单栏）
-
-原生 `Local AI.app` 是 **8787 Control API 的客户端**，不重写 Runtime。菜单栏 **template 状态图标** + popover 是第一层；Console 是第二层；Settings 只走 ⌘,（符合 macOS HIG）。发布采用双轨：当前主版本走 **Developer ID + 公证**；Mac App Store 走独立架构支线，不是给当前包直接打开 Sandbox。边界见 `docs/DISTRIBUTION-STRATEGY.md`。
-
-```bash
-cd ~/AI/local-ai-control-center
-bash scripts/build_app.sh          # SwiftPM release + Hardened Runtime
-RELEASE_BUILD=1 bash scripts/build_app.sh  # 生产门禁：Developer ID + 公证 + staple
-open "dist/Local AI.app"           # 或 local-ai app
-```
-
-| 项 | 值 |
-|---|---|
-| 产物 | `dist/Local AI.app`（`dist/` 不入库） |
-| Bundle ID | `com.localai.controlcenter.app` |
-| 版本 | App `dist/Local AI.app` 0.5.1 (23) · 控制面 0.5.1-agent（ad-hoc 不可发行） |
-| 最低系统 | macOS 15+ |
-| 语言 | 英语 / 简体中文。默认跟随系统（macOS 或浏览器为中文即中文）；Settings、Web 侧栏可覆盖（菜单栏 Popover 不再放语言选择） |
-| 签名 | 开发包可 ad-hoc；生产包必须 `RELEASE_BUILD=1`，并通过 Developer ID、公证、staple 与 `scripts/release_check.sh` |
-| 源码 | `apps/LocalAIApp/` |
-| 构建注意 | 必须走 `scripts/build_app.sh`；CLT 不要用 `@State`/`@AppStorage` |
-
-**交互**
-
-- 左键状态项：Popover（状态、内存/速度/接受率、**一个**主按钮 Start 或 Stop、Safe⇄Fast、Copy / Console）。语言与生命周期说明在 Settings。
-- 右键：Console、Copy API Config、Dashboard、Quit（默认 Quit 会停控制面，不只关图标）。
-- Console 边栏分组：Control / Decode / Integrate / Observe。窗口标题随当前页变化。工具栏：Start/Stop/Restart 用 SF Symbol；已安装筛选、Discover 搜索、Logs 搜索在工具栏（不用 `.searchable`）。Models 表可选择/排序，右侧检查器；Return 设 Target 或 Draft。关掉 Console **不会**退出 App。切页时窗口外框尺寸不变。
-- 菜单：File（打开控制台 / 仪表盘 / 显示模型库）、Edit（拷贝 API ⌘⇧C）、Runtime（⌘⇧R 启动、⌘⇧K 停止、⌘⌥R 重启）、Window（控制台 ⌘L）、Help 三件事、系统 About 面板。设置不再出现在侧栏。库目录在 Settings → General；可把文件夹拖到 Models 或 General。
-- 控制面不可达时 Popover/Console 给出 First Run，而不是只有红字。
-- 通知权限在第一次 Start Runtime / Start Control Plane 时才申请。
-
-**生命周期（会话由 App 拥有）**
-
-| 操作 | 效果 |
-|---|---|
-| 打开 App | 拉起控制面 8787 + 网关 8080（若已停）。默认不加载 27B |
-| Start | 加载模型（18080） |
-| Stop | 只卸载模型；8787/8080 仍在，方便再 Start |
-| 关掉 Console | 回到菜单栏，服务继续 |
-| Quit（默认） | 卸载模型 + `bootout` 控制面/网关，释放 8787/8080/18080 |
-| Settings → 退出后保持 API | 菜单栏退出后 Agent 仍可打 8080，直到注销或下次默认 Quit |
-| 登录项 | 启动 **Local AI.app**，不是无界面 8787 |
-
-当前主版本**不是** Mac App Store 包（其 App Sandbox 与现有 launchctl / 项目目录访问冲突）。App Store 版将在独立 target、bundle id、entitlements、bundled helper 与 security-scoped bookmarks 下开发；不得复用主版本的进程监管和发布配置。当前构建机若无 Developer ID 证书，产物只能是 ad-hoc 开发包。完整 Liquid Glass 多层图标需 Icon Composer + Xcode，本版为克制的单层 icns。
-
-## DFlash（Fast Mode）
-
-- Settings 里 **Fast 配方**可切换：**官方 DFlash 2（推荐配置）** 或 **Heretic**。切换会同时更换 Target、Draft 与对应旋钮；公开模型名默认跟着 Target 走，手动改过则锁定。
-- Heretic：`McG-221/Qwen3.8-27B-heretic-ara-mlx-8Bit` + `jfan/Qwen3.8-27B-heretic-dflash`（DFlash 1，训练块 16）。
-- 官方 DFlash 2：`lmstudio-community/Qwen3.8-27B-MLX-4bit` + `z-lab/Qwen3.8-27B-DFlash2`。模型不在磁盘时页面会标明 missing，不会假装已加载。
-- Fast 引擎是社区 **dflash-mlx** 的 `dflash serve`，安装器固定到含 Qwen3.8 DFlash2 的上游 commit `60803233`（包版本 0.1.10）；**不是** `pip install dflash`（那个包会盖掉 serve）。
-- DFlash 页实时显示接受率、每周期 token 数、生成速度、Fallback 次数。
-- Heretic Draft 的 block size = 16 由训练决定。官方 DFlash2 checkpoint 的训练块为 8，但当前引擎能力上限为 5；服务会自动选择实际校验宽度，CLI 不提供 `--block-size`。Auto Tune 比较 adaptive/full-5、fixed/full-5 与 fixed/cap-4。
-- M5 Max 起始参数为 prefill step 2048、Draft 长上下文窗口 64+1024、内存前缀缓存 4 条/8GB、SSD L2 50GB、MLX cache 4GB；所有参数都先经过 CLI 能力探针再下发。
-- 可调校验：`verify-mode`（adaptive/dflash）与 `verify-len-cap` — 用 **Benchmark → Auto Tune** 实测选优。
-- Fast 崩溃时看门狗**自动回退 Safe**，请求不中断；接受率持续 <25% 会提示建议 Safe（不强切）。
-
-判断是否“真的加速”不能只看一个 tok/s：运行态必须显示 `mode_used=dflash`、正确的 Target / Draft / quant 参数，并同时观察接受率、TTFT、physical/restored prefill 和回退次数。Benchmark → DFlash A/B 会在同一 prompt 下依次测 Safe 与 Fast，避免把不同上下文、不同缓存状态的数字硬拼成加速比。
-
-## Agent 接入
-
-Agents 页为每个工具生成配置并可一键 Test Connection。核心三项对所有 OpenAI 兼容工具通用：
-
-```
-Base URL : http://127.0.0.1:8080/v1
-API Key  : local
-Model    : Qwen3.8-27B-4bit   # 总览 / API 页可改；旧名 qwen3.8-27b-local 仍能调通
-```
-
-- **Grok.app**：自定义 OpenAI，Base URL 带 `/v1`。Responses 与 Chat Completions 都由网关翻译，不必再为协议 400 切接口。
-- **OpenCode**：`~/.config/opencode/opencode.json` 加 provider（Agents 页有完整 JSON 可复制）。已实测端到端完成「读文件→改代码→跑 pytest→3 passed」完整任务。
-- **Cursor**：Settings → Models → Override OpenAI Base URL（部分云端功能不适用本地端点）。
-- **Codex CLI**：`~/.codex/config.toml` 加 `model_providers.local`。Codex 默认 Responses，网关会译成 Chat Completions。
-- **Cline / Roo Code**：选 "OpenAI Compatible" Provider 填三项即可。
-- **Claude Code / CodeG**：`ANTHROPIC_BASE_URL=http://127.0.0.1:8080`（不要加 `/v1`，也不要末尾 `/`），`ANTHROPIC_API_KEY=local`（或 `ANTHROPIC_AUTH_TOKEN=local`），以及 **`CLAUDE_CODE_MAX_OUTPUT_TOKENS=8192`**。不要设 64000——那是 Claude 自己的输出帽，不是 App「最大上下文」。网关提供 `/v1/messages`，并兼容 CLI 把 `?beta=true` 写进路径、以及 `/v1/messages/count_tokens`。模型选当前 alias（如 `Qwen3.8-27B-4bit`）或 `sonnet`。CodeG 会并行打两路流式请求，且会在 user 消息后再跟一段 system；网关会排队并合并 system，否则 dflash 会 404（Claude 显示成 503 重试）。
-
-客户端版本升级后先运行 `.venv/bin/python scripts/check_agent_contracts.py`。长时间稳定性由用户按需运行 `.venv/bin/python scripts/soak_production.py --hours 2` 或 `--hours 8`；脚本不会被安装或构建流程自动触发。
-
-Tool Calling 已真实验证：模型输出标准 `tool_calls` + 合法 JSON 参数 + `finish_reason: "tool_calls"`（Benchmark → Tool Calling Probe 可随时复测）。
-
-### 可选：长任务契约
-
-普通 Agent 请求不受影响。需要跨中断恢复和最终验收时，先调用 `POST /gateway/tasks`
-建立任务，再为模型请求携带 `X-LocalAI-Task-ID`。网关会把 `tool_calls`、`length`、取消、
-自然停止分别记录为 `waiting_tool`、`waiting_continuation`、`interrupted`、`verifying`；
-只有 `POST /gateway/tasks/{id}/complete` 的全部验收条件通过后才会进入 `completed`。
-
-检查点只保存文件路径和 evidence digest，不保存 prompt、工具输出或测试日志。内置 referee
-只检查显式白名单工作区内的文件存在、大小或 SHA-256；不会从 HTTP API 执行任意 shell。
-其他仓库需先加入 `agent_runtime.task_workspace_roots`。
-
-非流式请求还可携带 `X-LocalAI-Idempotency-Key`：同进程、30 分钟内重试直接重放原响应；
-网关重启或结果被淘汰后返回 `idempotency_result_unavailable`，不会把可能有副作用的回合
-悄悄再跑一次。流式请求使用任务检查点恢复，不伪造整条 SSE 重放。
-
-任务控制也可使用 `local-ai task create|list|status|checkpoint|resume|cancel|verify|complete`。
-`create` 读取 manifest JSON，checkpoint/verify/complete 读取独立 JSON，适合 Agent wrapper 或 CI
-在不修改业务仓库内容的情况下接入。完整契约见 [`docs/TASK-SUPERVISOR.md`](docs/TASK-SUPERVISOR.md)。
-
-## Benchmark
-
-- **Quick**：当前模式单次测速（tok/s、TTFT、tokens）。
-- **DFlash A/B**：自动 Safe→测→Fast→测→恢复原模式，输出双速度、Speedup、RAM、接受率。
-- **Auto Tune**：遍历 verify 配置组合，推荐最快稳定项。
-- **Tool Calling Probe**：真实验证 OpenAI tool_calls 契约。
-- 固定 prompt 集（编码短/长、Agent 工具、中文推理、8K 长上下文），temperature=0，全部历史存 SQLite。
-
-## Monitoring / Memory Safety
-
-- SSE 推送（2s 采样，无高频轮询）：统一内存、内核内存压力、Swap、CPU、生成/预填充速度、TTFT、接受率、RSS。
-- Swap 超阈值（默认 4GB）或压力 critical 时横幅告警并给出建议（降 context / 减并发 / 卸载模型）。
-- GPU 利用率 macOS 无授权接口，**如实不显示**，不造假数据。
-
-## Logs
-
-Logs 页分 Runtime / API / Backend / Benchmark 四类，默认「重要优先」降噪（错误、警告、重启、模型加载、基准），支持搜索、Errors only、自动滚动、复制。
-
-## 控制面服务（launchd）
-
-```
-~/Library/LaunchAgents/com.localai.controlcenter.backend.plist   # 8787
-~/Library/LaunchAgents/com.localai.controlcenter.gateway.plist   # 8080
-```
-
-`RunAtLoad` 为 **false**：登录不会偷偷占 8787。KeepAlive 只在 **job 已被 load** 时做崩溃拉起（App 打开期间）。**默认从 Local AI.app Quit 会 bootout**，端口释放。需要给 Cursor 等 Agent 留 API 时，在 Settings 打开「退出后保持 API」。
-
-**模型不随登录加载**（27B 会占 ~29GB 内存），仅当点 Start 或开启 Auto-load（控制面启动时）才加载。Settings → Services 可安装/卸载 LaunchAgent（安装 ≠ 登录常驻）。无 App、只用 CLI 时：`local-ai start` / `local-ai stop` 仍可单独管控制面。
-
-## 配置
-
-单一来源 `config/config.yaml`（端口、Target/Draft、模式、context、DFlash 参数、别名、日志级别、隐私开关）。Web Settings 页修改即持久化；涉及运行时的改动会明确提示 Restart。
-
-仓库只保留 `config/config.example.yaml`。`data/`、`logs/`、本机配置和动态生成的 `launchd/*.plist` 都被忽略；安装器会按当前 checkout 的真实路径生成 LaunchAgent，避免把个人绝对路径提交到仓库。
-
-## 安全与隐私
-
-- 全部端口仅监听 `127.0.0.1`，无 LAN/公网暴露选项（本版有意不提供）。
-- 无 Telemetry、无 Analytics。只有用户主动搜索或下载模型时才访问 Hugging Face；推理请求不会发送到外部服务。
-- SQLite 只存事件与基准结果，**默认不存 prompt 内容**（Settings → Privacy 可显式开启）。
-
-## Testing
-
-```bash
-.venv/bin/python -m pytest -q            # 离线单元测试 + 需本地服务的集成测试
-cd frontend && npx vitest run            # 前端
-```
-
-## Troubleshooting
-
-| 症状 | 处理 |
-|---|---|
-| API 返回 503 | 响应体的 `how_to_fix` 有明确指引；通常是 Runtime 未启动 → Start |
-| launchd 服务 exit 78 | 项目在 TCC 保护目录（Desktop/Documents）→ 移到 `~/AI/` 重装服务 |
-| Fast 模式反复崩溃 | 看 Logs → Runtime；看门狗已自动回退 Safe；可 A/B 验证 draft 兼容性 |
-| 页面数字全是 `—` | Safe 模式下 mlx-lm 不提供 /metrics，属如实展示；Fast 模式才有细粒度指标 |
-| 改了设置不生效 | 看顶部 Restart required 横幅，点 Restart now |
-| 内存告警 | 降 max context / 停其他大模型应用；Swap 阈值可在 Settings → Advanced 调 |
-| 菜单栏没有 Local AI | `bash scripts/build_app.sh` 后 `local-ai app`；配件应用不在 Dock，看状态栏右侧 |
-| `swift build` 找不到宏 / 编到错误目录 | 用 `scripts/build_app.sh`，不要在 `apps/` 目录裸跑 `swift build` |
-| 菜单栏 App 仍显示英文键名 | Settings → Language；确认包内有 `en.lproj` / `zh-Hans.lproj` |
-| 打开 App 被拦截 | ad-hoc 未公证；右键 → 打开。公证需要 Developer ID |
-
-## Update / Uninstall
-
-```bash
-# Update
-cd ~/AI/local-ai-control-center && git pull && bash scripts/install.sh
-# 需要新版菜单栏 App 时再跑：bash scripts/build_app.sh
-
-# Uninstall（不影响 LM Studio / Ollama / 模型文件）
-# 若开过「登录时启动 Local AI.app」：先在 App Settings 关掉 Launch at Login，再退出 App
+# 卸载服务；不会删除 LM Studio / Ollama / 模型文件
 launchctl bootout gui/$(id -u)/com.localai.controlcenter.backend
 launchctl bootout gui/$(id -u)/com.localai.controlcenter.gateway
 rm -f ~/Library/LaunchAgents/com.localai.controlcenter.{backend,gateway}.plist
 rm -f ~/.local/bin/local-ai
-rm -rf ~/AI/local-ai-control-center
 ```
+
+删除仓库目录前，先确认没有未提交的本地配置或测试证据。模型目录不在仓库内，不随项目卸载。
+
+---
+
+Local AI Control Center is an independent community project. Product and model names belong to their respective owners.

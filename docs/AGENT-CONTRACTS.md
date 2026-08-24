@@ -25,10 +25,11 @@ Live evidence lives in `docs/AGENT-PRODUCTIVITY-EVIDENCE.md`.
   the active model context. The gateway publishes the proven runtime limit
   (`min(engine, model, tokenizer)`) and counts the rendered chat template.
   Oversized turns fail before taking the Metal slot; tool history is never
-  silently truncated. When the gateway clips a 32k/64k output request, engine
-  `length` maps to Anthropic `stop_reason=end_turn` (not `max_tokens`) so
-  Claude Code does not abort as if it hit 64k. Gateway `finish_class` is
-  still `budget_exhausted`.
+  silently truncated. Engine `length` always maps to Anthropic
+  `stop_reason=max_tokens`, including gateway-clipped turns; partial output is
+  never disguised as a natural `end_turn`. Gateway `finish_class` remains
+  `budget_exhausted`. A matching Agent/tool retry within ten minutes is
+  promoted from the 4K production budget to the 8K/450s artifact profile.
 - Task completion is a **class**, not a pelican HTML gate. Same failure family:
   silent budget clip, empty-dir glob nomatch, chat-dump instead of Write.
   `finish_reason=length` is `finish_class=budget_exhausted`, not an error.
@@ -44,10 +45,9 @@ Live evidence lives in `docs/AGENT-PRODUCTIVITY-EVIDENCE.md`.
   `POST /v1/messages/count_tokens`, `HEAD /api/hello`.
 - Shape: trailing `system` after `user` must coalesce to the front.
 - Tools: `tool_use` / `tool_result` / thinking block.
-  Unclipped engine `length` → Anthropic `stop_reason=max_tokens`.
-  Gateway-clipped `length` → `end_turn` (Claude Code must not treat our
-  4096/8192 clip as “exceeded 64000”). Gateway `finish_class` stays
-  `budget_exhausted`.
+  Every engine `length` → Anthropic `stop_reason=max_tokens`, including a
+  gateway-clipped 4096/8192 turn. Gateway `finish_class` stays
+  `budget_exhausted`; a matching tool retry can promote to 8192/450s.
 
 | Cap people mix up | What it actually is | What to set |
 |---|---|---|

@@ -305,7 +305,7 @@ def test_anthropic_non_stream_length_maps_to_max_tokens():
     assert out["stop_reason"] == "max_tokens"
 
 
-def test_anthropic_clipped_length_is_end_turn_not_client_64k():
+def test_anthropic_clipped_length_remains_max_tokens():
     out = chat_to_messages({
         "model": "local",
         "choices": [{
@@ -314,15 +314,14 @@ def test_anthropic_clipped_length_is_end_turn_not_client_64k():
         }],
         "usage": {"prompt_tokens": 5, "completion_tokens": 9},
     }, budget_clipped=True)
-    assert out["stop_reason"] == "end_turn"
+    assert out["stop_reason"] == "max_tokens"
 
 
-def test_anthropic_stream_clipped_length_is_end_turn():
+def test_anthropic_stream_clipped_length_remains_max_tokens():
     mapper = AnthropicStreamMapper(model="local", input_tokens=10, budget_clipped=True)
     mapper.feed({"choices": [{"delta": {"content": "hi"}, "finish_reason": "length"}]})
     closed = b"".join(mapper.feed("[DONE]")).decode()
-    assert '"stop_reason":"end_turn"' in closed
-    assert "max_tokens" not in closed
+    assert '"stop_reason":"max_tokens"' in closed
 
 
 def test_detect_grok_user_agent():

@@ -10,7 +10,7 @@
 
 - 单次输出最多 4096 tokens；请求更大时在网关收敛，并返回 `X-LocalAI-Max-Tokens`。**新建文件**类大产出（HTML/Python/markdown 都算同一类）可自动升到 `artifact`（8192 / 450s）。普通「修 foo.py」不升档。Settings「Agent 单轮输出预算」是推荐的 `CLAUDE_CODE_MAX_OUTPUT_TOKENS`（默认配置 4096 时仍推荐 **8192**），不要设 64000。Claude「超过 64000 输出 token」是客户端输出帽，不是 App 最大上下文。
 - 工具任务关闭隐藏 thinking，优先快速产出工具调用。
-- 裁预算时向 system 注入作业约束。`finish_reason=length` 记为 `budget_exhausted`，不是错误。空目录 glob nomatch 不是网关故障。
+- 裁预算时向 system 注入作业约束。`finish_reason=length` 记为 `budget_exhausted`，并对 Anthropic 诚实返回 `stop_reason=max_tokens`，不会伪装成自然结束。同一 Agent 工具回合十分钟内重试会从 4K 自动升到 8K artifact 档。空目录 glob nomatch 不是网关故障。
 - 单 MLX 槽、最多 2 个等待、等待默认 300 秒（与 production deadline 对齐，并可继承占槽剩余截止）；过载返回可区分的 `local_queue_full` / `local_queue_timeout`。
 - 完全相同的活动请求返回 HTTP 409 `duplicate_inflight`，不会因客户端 retry 再排一份。
 - 300 秒 deadline；活动请求可从 App 或 API 取消。
@@ -32,7 +32,7 @@
 | 下载误删与状态误判止血 | 代码完成、实机通过 | 下载页无整目录删除；外部 `.part` 不再被认领；legacy 完成态自动对账；完整删除需 scope + 精确模型名 |
 | 请求预算 / tool thinking | 代码完成、自动测试通过 | 32000 类请求在 production 实际为 4096；tool thinking=false |
 | 去重 / 有界排队 | 代码完成、自动测试通过 | 两个相同并发仅一个进引擎；另一个 409；不同请求仍串行 |
-| Claude reasoning / usage / stop reason | 代码完成、自动测试通过 | thinking block、非零输入估算、引擎输出 usage。未裁剪 `length` → `max_tokens`；网关已裁剪 → `end_turn`（避免 Claude 报 64k） |
+| Claude reasoning / usage / stop reason | 代码完成、自动测试通过 | thinking block、非零输入估算、引擎输出 usage。所有 `length` → `max_tokens`；不会把截断内容伪装成 `end_turn`，同会话工具重试可自动升 8192/450s |
 | App 活动请求观测与取消 | 代码完成、Swift build 通过 | 每 2 秒刷新；显示 Agent、输入、工具、预算、elapsed、cache |
 | App 错误真相与恢复 | 代码完成、Swift 4/4 通过 | schema 错误显示 endpoint/字段且不冒充离线；健康轮询清旧错误；页面局部错误不污染 Runtime popover |
 | 协作取消 | **代码完成、短真机通过** | 关闭 upstream + DFlash prefill boundary 检查。72K prompt 在 2048 prefill 取消：gateway 0.04s / engine 8.53s 清空。仍不宣称 Metal interrupt |

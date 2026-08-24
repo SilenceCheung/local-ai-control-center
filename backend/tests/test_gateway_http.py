@@ -982,7 +982,7 @@ def test_length_finish_is_budget_exhausted_not_error(
     assert r.headers["x-localai-finish-class"] == "budget_exhausted"
 
 
-def test_anthropic_clipped_length_is_end_turn(
+def test_anthropic_clipped_length_is_max_tokens(
     client: TestClient, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async def fake_upstream(chat: dict[str, Any]) -> FakeUpstream:
@@ -1006,6 +1006,32 @@ def test_anthropic_clipped_length_is_end_turn(
     })
     assert r.status_code == 200, r.text
     body = r.json()
-    assert body["stop_reason"] == "end_turn"
+    assert body["stop_reason"] == "max_tokens"
     assert r.headers["x-localai-budget-clipped"] == "true"
     assert r.headers["x-localai-max-tokens"] == "4096"
+
+
+def test_recent_budget_exhaustion_promotes_agent_tool_retry(
+    client: TestClient, captured: dict[str, Any],
+) -> None:
+    headers = {"User-Agent": "claude-cli/2.8.4"}
+    body = {
+        "model": "local",
+        "messages": [{"role": "user", "content": "fix the null check in foo.py"}],
+        "max_tokens": 32000,
+        "tools": [{
+            "type": "function",
+            "function": {"name": "Edit", "parameters": {"type": "object"}},
+        }],
+    }
+    first = client.post("/v1/chat/completions", json=body, headers=headers)
+    assert first.status_code == 200, first.text
+    previous = gw.stats["recent_requests"][-1]
+    previous["finish_class"] = "budget_exhausted"
+    previous["finish_reason"] = "length"
+
+    second = client.post("/v1/chat/completions", json=body, headers=headers)
+    assert second.status_code == 200, second.text
+    assert captured["chat"]["max_tokens"] == 8192
+    assert second.headers["x-localai-profile"] == "artifact"
+    assert second.headers["x-localai-promote-reason"] == "prior_budget_exhausted"

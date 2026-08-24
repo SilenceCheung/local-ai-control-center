@@ -88,13 +88,13 @@
 | 主题 | 说明 | 关键文件 |
 |---|---|---|
 | A 文案 | Agents / Settings 写明 64K 是 Claude **客户端输出帽**，不是 App 最大上下文。推荐 `CLAUDE_CODE_MAX_OUTPUT_TOKENS=8192` | `backend/integrations/agents.py` `frontend/src/i18n/catalog.ts` `apps/LocalAIApp/Support/{en,zh-Hans}.lproj/Localizable.strings` |
-| B 协议 | 网关已裁剪且引擎 `length` → Anthropic `stop_reason=end_turn`（未裁仍是 `max_tokens`）。`finish_class` 仍为 `budget_exhausted` | `backend/compat/anthropic.py` `backend/gateway.py` |
+| B 协议 | 引擎 `length` 始终 → Anthropic `stop_reason=max_tokens`，不再把截断内容伪装成 `end_turn`。`finish_class` 仍为 `budget_exhausted` | `backend/compat/anthropic.py` `backend/gateway.py` |
 | C 旋钮 | `runtime.default_max_tokens` = Agent 单轮输出预算。配置 4096 时推荐/artifact 仍是 **8192**。未改 `config.yaml` 默认 4096，未把输出抬到 64000 | `backend/core/config.py` `agent_output_budget()` |
 | 观测 | `/gateway/stats` 增加 `agent_output_budget` / `production_max_tokens` / `deep_max_tokens`。API/总览显示「客户端 → 网关 · 引擎」 | `backend/gateway.py` `frontend/src/pages/{Overview,ApiPage,Settings}.tsx` |
 
 **验收重点 / 本轮实跑**
 
-1. 离线 pytest **117 passed**（忽略 live `test_api.py` / `test_agent_loop.py`）：32000→4096、HTML 升 8192、未裁 `length`→`max_tokens`、已裁 `length`→`end_turn`
+1. 离线 pytest 覆盖 32000→4096、HTML 升 8192，以及所有 `length`→`max_tokens`；同一 Agent 工具回合在十分钟内预算耗尽后重试会升到 8192/450 秒
 2. 前端 vitest **9 passed** + `pnpm build`；Swift `test_swift.sh` **5/5**
 3. 当时 27B 已是 `stopped`（18080 未听），官方 `restart-gateway` 会拒绝。只重拉了 8080（41399→59764）和 8787（41398→59928），**18080 全程 None，未 Start/Stop 27B**。新网关 `agent_output_budget=8192` / `production_max_tokens=4096` / `deep_max_tokens=16384`。未宣称 Metal 硬停。未把输出抬到 64000
 
@@ -941,7 +941,7 @@
 - **Agent 协议**：网关把 `/v1/responses`、`/v1/messages` 译成上游 `/v1/chat/completions`。`tool_choice` 函数指定降为 `auto`。`previous_response_id` 最多记 32 条并原子写入 `data/response_memory.json`，**流式回合必须连 `tool_calls` 一起记**。心跳 `: keepalive` 每 15s，且不得取消上游 `aiter_bytes`。Claude Code/CodeG：规范化 path 里的 `?beta=true` 与双斜杠；提供 `/v1/messages/count_tokens` 与 `/api/hello`；**流式完成前不放引擎锁**；把后置 `system` 折到开头。`sanitize_chat_body` 先 `normalize_message_roles`（`developer`/`instruction`→`system`，`function`→`tool`，未知→`user`）再 `coalesce_system_messages`。Anthropic 429 使用 `type=error` 信封。契约见 `docs/AGENT-CONTRACTS.md`、`backend/tests/test_compat.py`、`test_gateway_http.py`、`test_agent_loop.py`、`test_agent_contracts.py`。生产力签字只认 `docs/AGENT-PRODUCTIVITY-EVIDENCE.md`（v0.5.1-agent = L5）。
 - **`GET /gateway/stats`**：进程内 `stats` + `inflight_requests`。除 queue/duplicate/cancel/budget 外，新增 `context_rejected_total`。`scheduler.hard_cancel=false`、`cooperative_cancel=true`、`metal_interrupt=absent`。8080 `GET /metrics` 提供无 prompt、低基数 Prometheus 指标。
 - **取消**：`POST /gateway/requests/{id}/cancel` 返回 `{ok, hard_cancel:false, cooperative_cancel:true, metal_interrupt:"absent"}`，主动关闭上游；固定 DFlash 补丁在下一个 2048-token prefill chunk 或 decode boundary 检查停止。本轮 72K prompt 短验收为 8.53s engine clear；仍禁止称 Metal 硬停。
-- **预算与任务完成（一类）**：裁 `max_tokens` 时注入 `Local runtime job rules`。inflight/recent 含 `budget_clipped`、`requested_max_tokens`、`finish_class`、`job_kind`。`length` → `budget_exhausted`，独立计数，不进 `errors_total`。网关已裁剪的 Anthropic `length` 对外是 `stop_reason=end_turn`，未裁才是 `max_tokens`。`GET /gateway/stats` 的 `scheduler` 另含 `agent_output_budget` / `production_max_tokens` / `deep_max_tokens`。空目录 `*.html` / `*.py` nomatch 不是网关故障。create-file 类定义在 `backend/job_stability.py`；L6 默认验写 `demo.py`，HTML 只是实例。`agent_output_budget()`：Settings ≥4096 时推荐/artifact=`max(knob,8192)`；普通回合仍默认 4096。
+- **预算与任务完成（一类）**：裁 `max_tokens` 时注入 `Local runtime job rules`。inflight/recent 含 `budget_clipped`、`requested_max_tokens`、`finish_class`、`job_kind`。`length` → `budget_exhausted`，独立计数，不进 `errors_total`，并对 Anthropic 诚实返回 `stop_reason=max_tokens`，避免未完成内容被当作自然结束。同一 Agent + 协议 + 前缀在十分钟内发生预算耗尽时，下一次带工具重试自动升到 8192/450 秒 artifact 档。`GET /gateway/stats` 的 `scheduler` 另含 `agent_output_budget` / `production_max_tokens` / `deep_max_tokens`。空目录 `*.html` / `*.py` nomatch 不是网关故障。create-file 类定义在 `backend/job_stability.py`；L6 默认验写 `demo.py`，HTML 只是实例。`agent_output_budget()`：Settings ≥4096 时推荐/artifact=`max(knob,8192)`；普通首轮仍默认 4096。
 
 ## §3 排障
 

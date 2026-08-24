@@ -461,6 +461,40 @@ def _should_promote_artifact(chat: dict[str, Any], requested_n: int) -> bool:
     return _looks_like_artifact(chat)
 
 
+def _recent_budget_exhaustion(trace: dict[str, Any], *, window_s: float = 600.0) -> bool:
+    """Detect a recent truncated turn from the same Agent contract.
+
+    A single-slot local runtime should keep ordinary turns bounded, but
+    repeatedly clipping the same Agent at 4096 tokens is slower and less
+    reliable than promoting the retry once.  Agent + dialect + stable prefix
+    identifies the contract without retaining prompts or introducing a
+    user-visible session identifier.
+    """
+    agent = str(trace.get("agent") or "")
+    dialect = str(trace.get("dialect") or "")
+    prefix = str(trace.get("prefix_fingerprint") or "")
+    if not agent or agent == "unknown" or not dialect or not prefix:
+        return False
+    cutoff = time.time() - max(1.0, float(window_s))
+    recent = stats.get("recent_requests")
+    if not isinstance(recent, list):
+        return False
+    for row in reversed(recent):
+        if not isinstance(row, dict):
+            continue
+        completed = float(row.get("completed_at") or row.get("submitted_at") or 0.0)
+        if completed and completed < cutoff:
+            break
+        if (
+            row.get("finish_class") == "budget_exhausted"
+            and str(row.get("agent") or "") == agent
+            and str(row.get("dialect") or "") == dialect
+            and str(row.get("prefix_fingerprint") or "") == prefix
+        ):
+            return True
+    return False
+
+
 def _budget_notice(requested_n: int, effective: int) -> str:
     return (
         f"{BUDGET_NOTICE_MARK}: output budget is {effective} tokens "
@@ -539,6 +573,9 @@ def _apply_request_policy(request: Request, chat: dict[str, Any], trace: dict[st
         if _should_promote_artifact(chat, requested_n):
             profile = "artifact"
             promote_reason = "requested_budget"
+        elif chat.get("tools") and requested_n > production and _recent_budget_exhaustion(trace):
+            profile = "artifact"
+            promote_reason = "prior_budget_exhausted"
     cap, deadline_s = _profile_caps(profile)
     requested = chat.get("max_tokens")
     requested_n = requested if isinstance(requested, int) and requested > 0 else cap

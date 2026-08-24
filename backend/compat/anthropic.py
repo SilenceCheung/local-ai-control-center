@@ -63,13 +63,15 @@ def anthropic_stop_reason(
 ) -> str:
     """Map engine finish to Anthropic stop_reason.
 
-    Claude Code treats ``max_tokens`` as “hit MY 32k/64k cap” and aborts.
-    When the gateway clipped the request, ``length`` means our cap, not theirs.
+    Never disguise a gateway-clipped response as a natural ``end_turn``.  A
+    partial answer is still partial regardless of which layer imposed the
+    limit, and Agent clients need the truthful signal to continue or surface
+    an actionable budget error instead of silently accepting incomplete work.
     """
     if finish == "tool_calls" or has_tools:
         return "tool_use"
     if finish == "length":
-        return "end_turn" if budget_clipped else "max_tokens"
+        return "max_tokens"
     return "end_turn"
 
 

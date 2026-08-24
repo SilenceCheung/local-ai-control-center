@@ -79,15 +79,14 @@ def chat_to_responses(
     if created_at is None:
         created_at = int(time.time())
 
+    finish = choice.get("finish_reason")
+    incomplete = finish == "length"
     output: list[dict[str, Any]] = []
     if content:
-        output.append(_text_item(content))
+        output.append(_text_item(content, status="incomplete" if incomplete else "completed"))
     output.extend(tool_items)
 
-    status = "completed"
-    finish = choice.get("finish_reason")
-    if finish == "tool_calls":
-        status = "completed"
+    status = "incomplete" if incomplete else "completed"
 
     response: dict[str, Any] = {
         "id": response_id,
@@ -100,6 +99,8 @@ def chat_to_responses(
     }
     if "usage" in body:
         response["usage"] = _usage(body.get("usage"))
+    if incomplete:
+        response["incomplete_details"] = {"reason": "max_output_tokens"}
     if finish is not None:
         response["finish_reason"] = finish
     return response
@@ -124,11 +125,11 @@ def remember_turn(
     cache.put(rid, {"messages": msgs, "response": response})
 
 
-def _text_item(content: str) -> dict[str, Any]:
+def _text_item(content: str, *, status: str = "completed") -> dict[str, Any]:
     return {
         "id": f"msg_{uuid.uuid4().hex}",
         "type": "message",
-        "status": "completed",
+        "status": status,
         "role": "assistant",
         "content": [{"type": "output_text", "text": content}],
     }

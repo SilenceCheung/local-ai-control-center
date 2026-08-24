@@ -59,7 +59,7 @@ Agents ───────► Inference Gateway · FastAPI · 127.0.0.1:8080/v
 
 | 角色 | 模型 | 说明 |
 |---|---|---|
-| Target | `lmstudio-community/Qwen3.8-27B-MLX-4bit` | 官方 Qwen3.8-27B · MLX 4-bit · 默认 128K ctx |
+| Target | `lmstudio-community/Qwen3.8-27B-MLX-4bit` | 官方 Qwen3.8-27B · MLX 4-bit · 131K 物理上限，Agent 日用建议 64K / 49K 压缩 |
 | Draft | `z-lab/Qwen3.8-27B-DFlash2` | 官方配套 DFlash2 · `w4:gs64` · checkpoint block size 8 |
 | 可选配方 | `McG-221/...8Bit` + `jfan/...heretic-dflash` | Heretic 8-bit Target + DFlash 1 Draft，适合独立 A/B，不代表官方配方性能 |
 

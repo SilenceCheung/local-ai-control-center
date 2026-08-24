@@ -269,6 +269,15 @@ stats: dict[str, Any] = {
         "context_rejected_total": 0,
         "budget_limited_total": 0,
         "budget_exhausted_total": 0,
+        "continuation_required_total": 0,
+        "adaptive_promotions_total": 0,
+        "context_warning_total": 0,
+        "context_critical_total": 0,
+        "client_compactions_observed_total": 0,
+        "prefix_changes_total": 0,
+        "cache_hits_total": 0,
+        "cache_misses_total": 0,
+        "tool_schema_warning_total": 0,
         "last_queue_wait_ms": 0.0,
         "max_queue_wait_ms": 0.0,
         "queue_timeout_s": QUEUE_TIMEOUT_S,
@@ -277,6 +286,8 @@ stats: dict[str, Any] = {
         "metal_interrupt": "absent",
     },
     "recent_requests": [],
+    # Privacy-safe, bounded session summaries. No prompt or tool output content.
+    "sessions": {},
 }
 _inflight: dict[str, dict[str, Any]] = {}
 _upstream_start_tasks: dict[str, asyncio.Task[httpx.Response]] = {}
@@ -330,12 +341,38 @@ def _restore_persisted_observability() -> None:
     for key in (
         "queued_total", "rejected_total", "timeouts_total", "duplicates_total",
         "cancelled_total", "context_rejected_total", "budget_limited_total",
-        "budget_exhausted_total",
+        "budget_exhausted_total", "continuation_required_total",
+        "adaptive_promotions_total", "context_warning_total",
+        "context_critical_total", "client_compactions_observed_total",
+        "prefix_changes_total", "cache_hits_total", "cache_misses_total",
+        "tool_schema_warning_total",
     ):
         try:
             stats["scheduler"][key] = max(0, int(old_scheduler.get(key) or 0))
         except (TypeError, ValueError):
             pass
+    policy = load_config().get("agent_runtime") or {}
+    try:
+        ttl_s = max(60, int(policy.get("session_state_ttl_s") or 86400))
+        max_entries = max(1, int(policy.get("session_state_max_entries") or 128))
+    except (TypeError, ValueError):
+        ttl_s, max_entries = 86400, 128
+    now = time.time()
+    old_sessions = old.get("sessions") if isinstance(old.get("sessions"), dict) else {}
+
+    def last_seen(value: dict[str, Any]) -> float:
+        try:
+            return float(value.get("last_seen_at") or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    valid = [
+        (str(key), value) for key, value in old_sessions.items()
+        if isinstance(value, dict)
+        and now - last_seen(value) <= ttl_s
+    ]
+    valid.sort(key=lambda row: last_seen(row[1]), reverse=True)
+    stats["sessions"] = dict(valid[:max_entries])
     for key in ("last_queue_wait_ms", "max_queue_wait_ms"):
         try:
             stats["scheduler"][key] = max(0.0, float(old_scheduler.get(key) or 0.0))
@@ -382,6 +419,7 @@ def _request_shape(body: dict[str, Any], chat: dict[str, Any]) -> dict[str, Any]
         "tool_count": len(tools),
         "tool_schema_bytes": len(json.dumps(tools, ensure_ascii=False, default=str).encode("utf-8")),
         "prompt_fingerprint": _safe_fingerprint(messages),
+        "system_fingerprint": _safe_fingerprint(system_prefix),
         "prefix_fingerprint": _safe_fingerprint({"system": system_prefix, "tools": tools}),
     }
 
@@ -406,6 +444,37 @@ def _new_trace(
         "total_ms": None,
     }
     trace.update(_request_shape(body, chat))
+    tool_bytes = int(trace.get("tool_schema_bytes") or 0)
+    trace["tool_schema_pressure"] = (
+        "high" if tool_bytes >= 65536 else "warning" if tool_bytes >= 32768 else "normal"
+    )
+    if trace["tool_schema_pressure"] != "normal":
+        stats["scheduler"]["tool_schema_warning_total"] = int(
+            stats["scheduler"].get("tool_schema_warning_total") or 0
+        ) + 1
+    # Agent protocols do not share a portable session id. This contract hash
+    # remains stable across history growth and client-side compaction while
+    # retaining no prompt content. A caller-provided id wins when available.
+    explicit_session = request.headers.get("x-localai-session-id")
+    trace["session_fingerprint"] = _safe_fingerprint({
+        "explicit": explicit_session or None,
+        "agent": trace["agent"],
+        "dialect": dialect,
+        "model": chat.get("model"),
+        "system": trace.get("system_fingerprint"),
+    })
+    sessions = stats.get("sessions") if isinstance(stats.get("sessions"), dict) else {}
+    previous = sessions.get(str(trace.get("session_fingerprint") or ""))
+    if isinstance(previous, dict):
+        trace["session_turn"] = int(previous.get("turn_count") or 0) + 1
+        trace["previous_input_tokens"] = previous.get("last_input_tokens")
+        trace["prefix_changed"] = (
+            bool(previous.get("last_prefix_fingerprint"))
+            and previous.get("last_prefix_fingerprint") != trace.get("prefix_fingerprint")
+        )
+    else:
+        trace["session_turn"] = 1
+        trace["prefix_changed"] = False
     trace["request_fingerprint"] = _safe_fingerprint({
         "agent": trace["agent"],
         "dialect": dialect,
@@ -461,7 +530,7 @@ def _should_promote_artifact(chat: dict[str, Any], requested_n: int) -> bool:
     return _looks_like_artifact(chat)
 
 
-def _recent_budget_exhaustion(trace: dict[str, Any], *, window_s: float = 600.0) -> bool:
+def _recent_budget_exhaustion(trace: dict[str, Any], *, window_s: float | None = None) -> bool:
     """Detect a recent truncated turn from the same Agent contract.
 
     A single-slot local runtime should keep ordinary turns bounded, but
@@ -472,9 +541,18 @@ def _recent_budget_exhaustion(trace: dict[str, Any], *, window_s: float = 600.0)
     """
     agent = str(trace.get("agent") or "")
     dialect = str(trace.get("dialect") or "")
+    session = str(trace.get("session_fingerprint") or "")
     prefix = str(trace.get("prefix_fingerprint") or "")
-    if not agent or agent == "unknown" or not dialect or not prefix:
+    if not agent or agent == "unknown" or not dialect or not session:
         return False
+    if window_s is None:
+        try:
+            window_s = float(
+                (load_config().get("agent_runtime") or {}).get("budget_escalation_window_s")
+                or 1800
+            )
+        except (TypeError, ValueError):
+            window_s = 1800.0
     cutoff = time.time() - max(1.0, float(window_s))
     recent = stats.get("recent_requests")
     if not isinstance(recent, list):
@@ -489,7 +567,13 @@ def _recent_budget_exhaustion(trace: dict[str, Any], *, window_s: float = 600.0)
             row.get("finish_class") == "budget_exhausted"
             and str(row.get("agent") or "") == agent
             and str(row.get("dialect") or "") == dialect
-            and str(row.get("prefix_fingerprint") or "") == prefix
+            and (
+                str(row.get("session_fingerprint") or "") == session
+                or (
+                    not row.get("session_fingerprint")
+                    and str(row.get("prefix_fingerprint") or "") == prefix
+                )
+            )
         ):
             return True
     return False
@@ -606,6 +690,10 @@ def _apply_request_policy(request: Request, chat: dict[str, Any], trace: dict[st
             if isinstance(chat.get("chat_template_kwargs"), dict) else None
         ),
     })
+    if promote_reason:
+        stats["scheduler"]["adaptive_promotions_total"] = int(
+            stats["scheduler"].get("adaptive_promotions_total") or 0
+        ) + 1
     trace["request_fingerprint"] = _safe_fingerprint({
         "base": trace.get("request_fingerprint"),
         "profile": profile,
@@ -639,6 +727,62 @@ def _finish_class(trace: dict[str, Any], status: str, error_type: str | None) ->
     if status == "error":
         return "error"
     return "completed"
+
+
+def _turn_outcome(trace: dict[str, Any], finish_class: str) -> tuple[str, bool]:
+    """Return task-aware turn semantics without pretending to know task success."""
+    if finish_class == "budget_exhausted":
+        return "incomplete", True
+    if finish_class in {"cancelled", "rejected", "error"}:
+        return finish_class, False
+    if str(trace.get("finish_reason") or "") == "tool_calls":
+        return "tool_required", True
+    if str(trace.get("finish_reason") or "") == "stop":
+        return "final_candidate", False
+    return "completed_unknown", False
+
+
+def _update_session_summary(trace: dict[str, Any]) -> None:
+    key = str(trace.get("session_fingerprint") or "")
+    if not key:
+        return
+    sessions = stats.setdefault("sessions", {})
+    if not isinstance(sessions, dict):
+        sessions = {}
+        stats["sessions"] = sessions
+    previous = sessions.get(key) if isinstance(sessions.get(key), dict) else {}
+    outcome = str(trace.get("turn_outcome") or "completed_unknown")
+    exhausted = int(previous.get("consecutive_budget_exhaustions") or 0)
+    if outcome == "incomplete":
+        exhausted += 1
+    elif outcome == "final_candidate":
+        exhausted = 0
+    sessions[key] = {
+        "agent": trace.get("agent"),
+        "dialect": trace.get("dialect"),
+        "turn_count": int(previous.get("turn_count") or 0) + 1,
+        "last_seen_at": trace.get("completed_at"),
+        "last_request_id": trace.get("request_id"),
+        "last_input_tokens": trace.get("input_tokens"),
+        "last_context_pressure": trace.get("context_pressure"),
+        "last_prefix_fingerprint": trace.get("prefix_fingerprint"),
+        "last_cache_status": trace.get("cache_status"),
+        "last_turn_outcome": outcome,
+        "consecutive_budget_exhaustions": exhausted,
+        "client_compactions_observed": int(previous.get("client_compactions_observed") or 0)
+        + (1 if trace.get("client_compaction_observed") else 0),
+    }
+    policy = load_config().get("agent_runtime") or {}
+    try:
+        limit = max(1, int(policy.get("session_state_max_entries") or 128))
+    except (TypeError, ValueError):
+        limit = 128
+    if len(sessions) > limit:
+        oldest = min(
+            sessions,
+            key=lambda item: float((sessions.get(item) or {}).get("last_seen_at") or 0.0),
+        )
+        sessions.pop(oldest, None)
 
 
 async def _duplicate_response(trace: dict[str, Any]) -> JSONResponse | None:
@@ -705,6 +849,9 @@ async def _finish_trace(
 ) -> None:
     if trace is None:
         return
+    if trace.get("trace_finalized"):
+        return
+    trace["trace_finalized"] = True
     prior_finish = trace.get("finish_reason")
     if trace.get("engine_started_at"):
         metrics = await _engine_last_request()
@@ -718,10 +865,31 @@ async def _finish_trace(
         trace["error_type"] = error_type
     finish_class = _finish_class(trace, status, error_type)
     trace["finish_class"] = finish_class
+    outcome, continuation_required = _turn_outcome(trace, finish_class)
+    trace["turn_outcome"] = outcome
+    trace["continuation_required"] = continuation_required
     if finish_class == "budget_exhausted":
         stats["scheduler"]["budget_exhausted_total"] = int(
             stats["scheduler"].get("budget_exhausted_total") or 0
         ) + 1
+    if continuation_required:
+        stats["scheduler"]["continuation_required_total"] = int(
+            stats["scheduler"].get("continuation_required_total") or 0
+        ) + 1
+    if trace.get("prefix_changed"):
+        stats["scheduler"]["prefix_changes_total"] = int(
+            stats["scheduler"].get("prefix_changes_total") or 0
+        ) + 1
+    cache_status = str(trace.get("cache_status") or "").lower()
+    if "hit" in cache_status or "restored" in cache_status:
+        stats["scheduler"]["cache_hits_total"] = int(
+            stats["scheduler"].get("cache_hits_total") or 0
+        ) + 1
+    elif cache_status and any(word in cache_status for word in ("miss", "cold", "evict")):
+        stats["scheduler"]["cache_misses_total"] = int(
+            stats["scheduler"].get("cache_misses_total") or 0
+        ) + 1
+    _update_session_summary(trace)
     recent = deque(stats.get("recent_requests") or [], maxlen=RECENT_REQUESTS_MAX)
     recent.append(trace)
     stats["recent_requests"] = list(recent)
@@ -739,6 +907,10 @@ async def _admit_context_or_reject(
         details = admit_request_context(chat)
     except ContextWindowExceeded as exc:
         details = exc.details
+        recommended = int(
+            details.get("recommended_context_tokens")
+            or details["effective_context_tokens"]
+        )
         trace.update({
             "input_tokens": details["input_tokens"],
             "estimated_input_tokens": details["input_tokens"],
@@ -746,6 +918,13 @@ async def _admit_context_or_reject(
             "effective_context_tokens": details["effective_context_tokens"],
             "context_required_tokens": details["required_tokens"],
             "history_truncated": False,
+            "recommended_context_tokens": recommended,
+            "compaction_trigger_tokens": details.get("compaction_trigger_tokens")
+            or max(1, recommended * 75 // 100),
+            "context_usage_ratio": details.get("context_usage_ratio")
+            or round(int(details["input_tokens"]) / max(1, recommended), 4),
+            "context_pressure": details.get("context_pressure") or "critical",
+            "compaction_recommended": details.get("compaction_recommended", True),
         })
         stats["scheduler"]["context_rejected_total"] = int(
             stats["scheduler"].get("context_rejected_total") or 0
@@ -780,7 +959,35 @@ async def _admit_context_or_reject(
         "effective_context_tokens": details["effective_context_tokens"],
         "context_required_tokens": details["required_tokens"],
         "history_truncated": False,
+        "recommended_context_tokens": details["recommended_context_tokens"],
+        "compaction_trigger_tokens": details["compaction_trigger_tokens"],
+        "context_usage_ratio": details["context_usage_ratio"],
+        "context_pressure": details["context_pressure"],
+        "compaction_recommended": details["compaction_recommended"],
     })
+    previous_input = trace.get("previous_input_tokens")
+    try:
+        trace["context_delta_tokens"] = int(details["input_tokens"]) - int(previous_input)
+        trace["client_compaction_observed"] = (
+            int(previous_input) >= 4096
+            and int(details["input_tokens"]) <= int(previous_input) * 0.7
+        )
+    except (TypeError, ValueError):
+        trace["context_delta_tokens"] = None
+        trace["client_compaction_observed"] = False
+    pressure = str(details["context_pressure"])
+    if pressure == "warning":
+        stats["scheduler"]["context_warning_total"] = int(
+            stats["scheduler"].get("context_warning_total") or 0
+        ) + 1
+    elif pressure == "critical":
+        stats["scheduler"]["context_critical_total"] = int(
+            stats["scheduler"].get("context_critical_total") or 0
+        ) + 1
+    if trace.get("client_compaction_observed"):
+        stats["scheduler"]["client_compactions_observed_total"] = int(
+            stats["scheduler"].get("client_compactions_observed_total") or 0
+        ) + 1
     return None
 
 
@@ -823,6 +1030,7 @@ def _queue_error(exc: AdmissionRejected, trace: dict[str, Any] | None = None) ->
         headers={
             "Retry-After": str(exc.retry_after),
             "X-LocalAI-Queue-Reason": code,
+            **_trace_headers(trace),
         },
         content=content,
     )
@@ -830,14 +1038,24 @@ def _queue_error(exc: AdmissionRejected, trace: dict[str, Any] | None = None) ->
 
 def _cancelled_response(trace: dict[str, Any]) -> JSONResponse:
     deadline = trace.get("cancel_reason") == "deadline"
-    return JSONResponse(status_code=504 if deadline else 409, content={"error": {
-        "message": (
-            "The local request exceeded its production deadline."
-            if deadline else "The local request was cancelled."
-        ),
-        "type": "local_timeout_error" if deadline else "local_cancelled_error",
-        "code": "request_deadline_exceeded" if deadline else "request_cancelled",
-    }})
+    return JSONResponse(
+        status_code=504 if deadline else 409,
+        headers=_trace_headers(trace),
+        content={"error": {
+            "message": (
+                "The local request exceeded its production deadline."
+                if deadline else "The local request was cancelled."
+            ),
+            "type": "local_timeout_error" if deadline else "local_cancelled_error",
+            "code": "request_deadline_exceeded" if deadline else "request_cancelled",
+            "request_id": trace.get("request_id"),
+            "retryable": bool(deadline),
+            "recovery": (
+                "Retry with X-LocalAI-Profile: artifact or deep only when the job needs it."
+                if deadline else "Resume from the last durable file or tool result."
+            ),
+        }},
+    )
 
 
 def _trace_headers(trace: dict[str, Any] | None) -> dict[str, str]:
@@ -859,12 +1077,35 @@ def _trace_headers(trace: dict[str, Any] | None) -> dict[str, str]:
         headers["X-LocalAI-Promote-Reason"] = str(trace["promote_reason"])
     if trace.get("finish_class"):
         headers["X-LocalAI-Finish-Class"] = str(trace["finish_class"])
+    if trace.get("turn_outcome"):
+        headers["X-LocalAI-Turn-Outcome"] = str(trace["turn_outcome"])
+    if trace.get("continuation_required"):
+        headers["X-LocalAI-Continuation-Required"] = "true"
     if trace.get("effective_context_tokens"):
         headers["X-LocalAI-Context-Window"] = str(trace["effective_context_tokens"])
     if trace.get("input_tokens") is not None:
         headers["X-LocalAI-Input-Tokens"] = str(trace["input_tokens"])
+    if trace.get("recommended_context_tokens"):
+        headers["X-LocalAI-Recommended-Context"] = str(
+            trace["recommended_context_tokens"]
+        )
+    if trace.get("compaction_trigger_tokens"):
+        headers["X-LocalAI-Compaction-Threshold"] = str(
+            trace["compaction_trigger_tokens"]
+        )
+    if trace.get("context_usage_ratio") is not None:
+        headers["X-LocalAI-Context-Usage"] = str(trace["context_usage_ratio"])
+    if trace.get("context_pressure"):
+        headers["X-LocalAI-Context-Pressure"] = str(trace["context_pressure"])
+    if trace.get("compaction_recommended"):
+        headers["X-LocalAI-Compaction-Recommended"] = "true"
+    if trace.get("session_turn"):
+        headers["X-LocalAI-Session-Turn"] = str(trace["session_turn"])
     if trace.get("token_count_method"):
         headers["X-LocalAI-Token-Count-Method"] = str(trace["token_count_method"])
+    if trace.get("tool_schema_pressure") and trace.get("tool_schema_pressure") != "normal":
+        headers["X-LocalAI-Tool-Schema-Pressure"] = str(trace["tool_schema_pressure"])
+        headers["X-LocalAI-Tool-Schema-Bytes"] = str(trace.get("tool_schema_bytes") or 0)
     return headers
 
 
@@ -1029,6 +1270,26 @@ async def prometheus_metrics() -> Response:
         f"localai_gateway_cancelled_total {int(sched.get('cancelled_total') or 0)}",
         "# TYPE localai_gateway_context_rejected_total counter",
         f"localai_gateway_context_rejected_total {int(sched.get('context_rejected_total') or 0)}",
+        "# TYPE localai_gateway_budget_exhausted_total counter",
+        f"localai_gateway_budget_exhausted_total {int(sched.get('budget_exhausted_total') or 0)}",
+        "# TYPE localai_gateway_continuation_required_total counter",
+        f"localai_gateway_continuation_required_total {int(sched.get('continuation_required_total') or 0)}",
+        "# TYPE localai_gateway_adaptive_promotions_total counter",
+        f"localai_gateway_adaptive_promotions_total {int(sched.get('adaptive_promotions_total') or 0)}",
+        "# TYPE localai_gateway_context_warning_total counter",
+        f"localai_gateway_context_warning_total {int(sched.get('context_warning_total') or 0)}",
+        "# TYPE localai_gateway_context_critical_total counter",
+        f"localai_gateway_context_critical_total {int(sched.get('context_critical_total') or 0)}",
+        "# TYPE localai_gateway_client_compactions_observed_total counter",
+        f"localai_gateway_client_compactions_observed_total {int(sched.get('client_compactions_observed_total') or 0)}",
+        "# TYPE localai_gateway_prefix_changes_total counter",
+        f"localai_gateway_prefix_changes_total {int(sched.get('prefix_changes_total') or 0)}",
+        "# TYPE localai_gateway_cache_hits_total counter",
+        f"localai_gateway_cache_hits_total {int(sched.get('cache_hits_total') or 0)}",
+        "# TYPE localai_gateway_cache_misses_total counter",
+        f"localai_gateway_cache_misses_total {int(sched.get('cache_misses_total') or 0)}",
+        "# TYPE localai_gateway_tool_schema_warning_total counter",
+        f"localai_gateway_tool_schema_warning_total {int(sched.get('tool_schema_warning_total') or 0)}",
         "# TYPE localai_gateway_queue_wait_milliseconds gauge",
         f"localai_gateway_queue_wait_milliseconds {float(sched.get('last_queue_wait_ms') or 0):.3f}",
     ]
@@ -1089,7 +1350,9 @@ async def models(request: Request) -> dict[str, Any]:
         "object": "model",
         "created": int(st.started_at or time.time()),
         "owned_by": "local",
-        "context_window": capabilities["effective_context_tokens"],
+        "context_window": capabilities["recommended_context_tokens"],
+        "hard_context_window": capabilities["effective_context_tokens"],
+        "compaction_trigger_tokens": capabilities["compaction_trigger_tokens"],
         "max_output_tokens": max_output,
     }]
     if st.target_model and st.target_model != alias:
@@ -1098,7 +1361,9 @@ async def models(request: Request) -> dict[str, Any]:
             "object": "model",
             "created": int(st.started_at or time.time()),
             "owned_by": "local",
-            "context_window": capabilities["effective_context_tokens"],
+            "context_window": capabilities["recommended_context_tokens"],
+            "hard_context_window": capabilities["effective_context_tokens"],
+            "compaction_trigger_tokens": capabilities["compaction_trigger_tokens"],
             "max_output_tokens": max_output,
         })
     created = int(st.started_at or time.time())
@@ -1110,7 +1375,9 @@ async def models(request: Request) -> dict[str, Any]:
                 "object": "model",
                 "created": created,
                 "owned_by": "local",
-                "context_window": capabilities["effective_context_tokens"],
+                "context_window": capabilities["recommended_context_tokens"],
+                "hard_context_window": capabilities["effective_context_tokens"],
+                "compaction_trigger_tokens": capabilities["compaction_trigger_tokens"],
                 "max_output_tokens": max_output,
             })
     return {"object": "list", "data": data}
@@ -1412,7 +1679,7 @@ async def _stream_mapped(
                 if dialect == "responses" and mapper_r is not None:
                     events, carry = map_chat_sse_chunk_to_responses(chunk, mapper_r, carry)
                     for ev in events:
-                        if b"event: response.completed" in ev:
+                        if b"event: response.completed" in ev or b"event: response.incomplete" in ev:
                             completed = True
                             await finalize("completed")
                         yield ev
@@ -1439,12 +1706,12 @@ async def _stream_mapped(
                 if carry.strip():
                     events, _ = map_chat_sse_chunk_to_responses(b"\n\n", mapper_r, carry)
                     for ev in events:
-                        if b"event: response.completed" in ev:
+                        if b"event: response.completed" in ev or b"event: response.incomplete" in ev:
                             completed = True
                             await finalize("completed")
                         yield ev
                 for ev in mapper_r.close():
-                    if b"event: response.completed" in ev:
+                    if b"event: response.completed" in ev or b"event: response.incomplete" in ev:
                         completed = True
                         await finalize("completed")
                     yield ev

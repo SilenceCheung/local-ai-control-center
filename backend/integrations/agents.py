@@ -117,7 +117,10 @@ def evidence_for(gateway_name: str, stats: dict[str, Any] | None = None) -> dict
 
 def agent_catalog() -> list[dict[str, Any]]:
     base, alias, key = _base_url(), _alias(), load_config()["api"]["api_key"]
-    context_window = int(context_capabilities()["effective_context_tokens"])
+    capabilities = context_capabilities()
+    hard_context_window = int(capabilities["effective_context_tokens"])
+    context_window = int(capabilities["recommended_context_tokens"])
+    compaction_limit = int(capabilities["compaction_trigger_tokens"])
     output_limit = int(agent_output_budget())
     stats = _gateway_stats()
     seen = _agents_seen(stats)
@@ -162,6 +165,17 @@ def agent_catalog() -> list[dict[str, Any]]:
             )
         return row
 
+    def model_config(base_url: str = base) -> dict[str, Any]:
+        return {
+            "base_url": base_url,
+            "api_key": key,
+            "model": alias,
+            "context_window": context_window,
+            "hard_context_window": hard_context_window,
+            "compaction_trigger_tokens": compaction_limit,
+            "max_output_tokens": output_limit,
+        }
+
     return [
         {
             "id": "cursor",
@@ -177,8 +191,7 @@ def agent_catalog() -> list[dict[str, Any]]:
                 "and cannot use a purely local endpoint. P1: shares the OpenCode Chat contract."
             ),
             "verification": verification("cursor", status_of("cursor")),
-            "config": {"base_url": base, "api_key": key, "model": alias,
-                       "context_window": context_window, "max_output_tokens": output_limit},
+            "config": model_config(),
             **extras("cursor"),
         },
         {
@@ -197,10 +210,11 @@ def agent_catalog() -> list[dict[str, Any]]:
                 f'[model_providers.local]\nname = "Local AI"\nbase_url = "{base}"\n'
                 f'env_key = "LOCAL_AI_KEY"   # export LOCAL_AI_KEY={key}\n'
                 'wire_api = "responses"\n\n'
-                f'[profiles.local]\nmodel_provider = "local"\nmodel = "{alias}"'
+                f'[profiles.local]\nmodel_provider = "local"\nmodel = "{alias}"\n'
+                f'model_context_window = {context_window}\n'
+                f'model_auto_compact_token_limit = {compaction_limit}'
             ),
-            "config": {"base_url": base, "api_key": key, "model": alias,
-                       "context_window": context_window, "max_output_tokens": output_limit},
+            "config": model_config(),
             **extras("codex"),
         },
         {
@@ -225,8 +239,7 @@ def agent_catalog() -> list[dict[str, Any]]:
                     }
                 }
             }, indent=2),
-            "config": {"base_url": base, "api_key": key, "model": alias,
-                       "context_window": context_window, "max_output_tokens": output_limit},
+            "config": model_config(),
             **extras("opencode"),
         },
         {
@@ -242,8 +255,7 @@ def agent_catalog() -> list[dict[str, Any]]:
                 "P1: shares the OpenCode Chat contract."
             ),
             "verification": verification("cline", status_of("cline")),
-            "config": {"base_url": base, "api_key": key, "model": alias,
-                       "context_window": context_window, "max_output_tokens": output_limit},
+            "config": model_config(),
             **extras("cline"),
         },
         {
@@ -259,8 +271,7 @@ def agent_catalog() -> list[dict[str, Any]]:
                 "P1: shares the OpenCode Chat contract."
             ),
             "verification": verification("roo-code", status_of("roo-code")),
-            "config": {"base_url": base, "api_key": key, "model": alias,
-                       "context_window": context_window, "max_output_tokens": output_limit},
+            "config": model_config(),
             **extras("roo-code"),
         },
         {
@@ -284,8 +295,7 @@ def agent_catalog() -> list[dict[str, Any]]:
                 f'context_window = {context_window}\n'
                 'stream_tool_calls = true'
             ),
-            "config": {"base_url": base, "api_key": key, "model": alias,
-                       "context_window": context_window, "max_output_tokens": output_limit},
+            "config": model_config(),
             **extras("grok"),
         },
         {
@@ -313,10 +323,11 @@ def agent_catalog() -> list[dict[str, Any]]:
                 f"export ANTHROPIC_BASE_URL={_origin()}\n"
                 f"export ANTHROPIC_API_KEY={key}\n"
                 f"export ANTHROPIC_MODEL={alias}\n"
+                f"export CLAUDE_CODE_AUTO_COMPACT_WINDOW={context_window}\n"
+                f"export CLAUDE_AUTOCOMPACT_PCT_OVERRIDE={capabilities['compaction_trigger_pct']}\n"
                 f"export CLAUDE_CODE_MAX_OUTPUT_TOKENS={agent_output_budget()}"
             ),
-            "config": {"base_url": _origin(), "api_key": key, "model": alias,
-                       "context_window": context_window, "max_output_tokens": output_limit},
+            "config": model_config(_origin()),
             **extras("claude-code"),
         },
     ]

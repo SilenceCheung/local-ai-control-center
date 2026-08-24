@@ -69,7 +69,8 @@ This file is the only live signature. `docs/PRODUCTION-AGENT-VALIDATION.md` and 
 
 - signed_through: `L5`
 - v0.5.1-agent eligible: `True`
-- long-run signed: `True`
+- session-stability gate: `True` (historical L4/L5 short run)
+- long-run signed: `False` (2h/8h user-run soak not executed for this build)
 - hard cancel: `not_claimed`
 - create-file job class (L6): `True`
 

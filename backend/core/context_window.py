@@ -126,6 +126,19 @@ def context_capabilities(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     if tokenizer_limit:
         proven.append(tokenizer_limit)
     effective = min(proven)
+    agent_runtime = blob.get("agent_runtime") or {}
+    recommended = _finite_positive(agent_runtime.get("recommended_context_tokens")) or 65_536
+    recommended = min(effective, recommended)
+
+    def policy_pct(key: str, default: int) -> int:
+        try:
+            return max(1, min(100, int(agent_runtime.get(key) or default)))
+        except (TypeError, ValueError):
+            return default
+
+    compact_pct = policy_pct("compaction_trigger_pct", 75)
+    warning_pct = policy_pct("context_warning_pct", 70)
+    critical_pct = max(warning_pct, policy_pct("context_critical_pct", 90))
     return {
         "effective_context_tokens": effective,
         "engine_context_tokens": engine_limit,
@@ -140,6 +153,13 @@ def context_capabilities(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         "target_model": runtime.get("target_model"),
         "target_path": model_path,
         "reserve_tokens": max(0, int(runtime.get("context_reserve_tokens") or 512)),
+        "recommended_context_tokens": recommended,
+        "compaction_trigger_tokens": max(1, recommended * compact_pct // 100),
+        "context_warning_tokens": max(1, recommended * warning_pct // 100),
+        "context_critical_tokens": max(1, recommended * critical_pct // 100),
+        "compaction_trigger_pct": compact_pct,
+        "context_warning_pct": warning_pct,
+        "context_critical_pct": critical_pct,
         "policy": "min(engine, model, tokenizer)",
     }
 
@@ -195,6 +215,26 @@ def inspect_request_context(
         0,
         int(capabilities["effective_context_tokens"]) - output_tokens - reserve,
     )
+    recommended = int(
+        capabilities.get("recommended_context_tokens")
+        or capabilities["effective_context_tokens"]
+    )
+    warning_tokens = int(
+        capabilities.get("context_warning_tokens") or max(1, recommended * 70 // 100)
+    )
+    critical_tokens = int(
+        capabilities.get("context_critical_tokens") or max(1, recommended * 90 // 100)
+    )
+    compaction_tokens = int(
+        capabilities.get("compaction_trigger_tokens") or max(1, recommended * 75 // 100)
+    )
+    usage_ratio = input_tokens / max(1, recommended)
+    if input_tokens >= critical_tokens:
+        pressure = "critical"
+    elif input_tokens >= warning_tokens:
+        pressure = "warning"
+    else:
+        pressure = "normal"
     return {
         **capabilities,
         "input_tokens": input_tokens,
@@ -202,6 +242,13 @@ def inspect_request_context(
         "required_tokens": required,
         "available_input_tokens": input_limit,
         "count_method": count_method,
+        "context_usage_ratio": round(usage_ratio, 4),
+        "context_pressure": pressure,
+        "recommended_context_tokens": recommended,
+        "compaction_trigger_tokens": compaction_tokens,
+        "context_warning_tokens": warning_tokens,
+        "context_critical_tokens": critical_tokens,
+        "compaction_recommended": input_tokens >= compaction_tokens,
         "accepted": required <= int(capabilities["effective_context_tokens"]),
         "history_truncated": False,
     }

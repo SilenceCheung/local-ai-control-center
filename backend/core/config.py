@@ -55,6 +55,17 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "auto_recover_hung": True,
         "enable_thinking": True,  # Qwen3.8 tokenizer default; set False to save tokens
     },
+    "agent_runtime": {
+        # A physical context limit is a safety ceiling, not a daily operating
+        # target. Keep enough headroom for tool schemas, compaction and output.
+        "recommended_context_tokens": 65536,
+        "compaction_trigger_pct": 75,
+        "context_warning_pct": 70,
+        "context_critical_pct": 90,
+        "session_state_ttl_s": 86400,
+        "session_state_max_entries": 128,
+        "budget_escalation_window_s": 1800,
+    },
     "dflash": {
         "enabled": True,
         # Real dflash-mlx knobs. Heretic draft block size (16) is trained-fixed.

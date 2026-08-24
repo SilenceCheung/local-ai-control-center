@@ -1,6 +1,6 @@
 # P0–P2 Production Readiness
 
-更新：2026-08-24。已落地 production-runtime-hardening：上下文真值/精确准入、协作取消、drain restart、progress watchdog、Prometheus、客户端版本矩阵。生产力历史签字仍以 `docs/AGENT-PRODUCTIVITY-EVIDENCE.md` 为准；本轮没有重跑全套 P0 yard，也没有执行 2h/8h soak，不能借短 smoke 扩大历史签字。
+更新：2026-08-24。已落地 production-runtime-hardening 与长周期 Agent 运行时第一阶段：上下文真值/精确准入、建议 64K 生产窗口、协议 incomplete 真值、会话摘要、协作取消、drain restart、progress watchdog、Prometheus、客户端版本矩阵。完整设计见 `docs/LONG-HORIZON-AGENT-RUNTIME.md`。本轮没有执行 2h/8h soak，不能借短 smoke 或历史 L4 扩大长期签字。
 
 ## 1. 生产目标
 
@@ -10,7 +10,8 @@
 
 - 单次输出最多 4096 tokens；请求更大时在网关收敛，并返回 `X-LocalAI-Max-Tokens`。**新建文件**类大产出（HTML/Python/markdown 都算同一类）可自动升到 `artifact`（8192 / 450s）。普通「修 foo.py」不升档。Settings「Agent 单轮输出预算」是推荐的 `CLAUDE_CODE_MAX_OUTPUT_TOKENS`（默认配置 4096 时仍推荐 **8192**），不要设 64000。Claude「超过 64000 输出 token」是客户端输出帽，不是 App 最大上下文。
 - 工具任务关闭隐藏 thinking，优先快速产出工具调用。
-- 裁预算时向 system 注入作业约束。`finish_reason=length` 记为 `budget_exhausted`，并对 Anthropic 诚实返回 `stop_reason=max_tokens`，不会伪装成自然结束。同一 Agent 工具回合十分钟内重试会从 4K 自动升到 8K artifact 档。空目录 glob nomatch 不是网关故障。
+- 裁预算时向 system 注入作业约束。`finish_reason=length` 记为 `budget_exhausted`：Anthropic 返回 `stop_reason=max_tokens`，Responses 返回 `status=incomplete` / `response.incomplete`，不会伪装成自然结束。同一会话工具回合 30 分钟内重试会从 4K 自动升到 8K artifact 档。空目录 glob nomatch 不是网关故障。
+- 131K 是物理硬上限，不再作为日用目标直接提供给 Agent；默认建议 64K、49K 触发压缩，保留工具和输出余量。网关只发出压力信号，不静默裁剪工具历史。
 - 单 MLX 槽、最多 2 个等待、等待默认 300 秒（与 production deadline 对齐，并可继承占槽剩余截止）；过载返回可区分的 `local_queue_full` / `local_queue_timeout`。
 - 完全相同的活动请求返回 HTTP 409 `duplicate_inflight`，不会因客户端 retry 再排一份。
 - 300 秒 deadline；活动请求可从 App 或 API 取消。
@@ -67,9 +68,10 @@
 
 1–8 全部形成同一 build、同一 runtime commit、同一模型文件的证据，才标记「生产力级通过」。
 
-**当前结论（2026-08-23）**
+**当前结论（2026-08-24）**
 
-- 日用协议 + 四家 P0 yard：`signed_through=L5`，`v051_eligible=true`，`long_run_signed=true`（L4=20 次短补全，不是 2 小时 soak）。
+- 历史日用协议 + 四家 P0 yard 曾达到 `signed_through=L5`、`v051_eligible=true`；L4 仅是 20 次短补全，现统一命名为 session-stability gate，**不得再记为 `long_run_signed=true`**。
+- 本轮长周期运行时自动回归通过后，只能恢复协议/短会话签字。`long_run_signed` 保持 false，直到用户在线下完成同一 commit、模型、配方的 2h/8h soak。
 - Metal kernel interrupt、2 小时/8 小时 soak、L2 压测 **未宣称**。用户将在线下自行执行 `scripts/soak_production.py --hours 2|8`。
 - 不得把 L5 软取消写成「10 秒硬停」；不得把 L4 写成长期 soak。
 - L6 create-file 类晚间真机 3/3 已签。仍不得把 Metal 软取消或 2h soak 写成已过。

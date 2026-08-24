@@ -258,6 +258,33 @@ def test_responses_stream_emits_text_delta_and_completed(client: TestClient) -> 
     assert "response.completed" in text
 
 
+def test_responses_length_is_incomplete_end_to_end(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def fake_upstream(_chat: dict[str, Any]) -> FakeUpstream:
+        return FakeUpstream(payload={
+            "id": "chatcmpl_partial",
+            "object": "chat.completion",
+            "model": "local",
+            "choices": [{
+                "index": 0,
+                "finish_reason": "length",
+                "message": {"role": "assistant", "content": "partial"},
+            }],
+            "usage": {"prompt_tokens": 8, "completion_tokens": 4096},
+        })
+
+    monkeypatch.setattr(gw, "_upstream_chat", fake_upstream)
+    response = client.post("/v1/responses", json={
+        "model": "local", "input": "long job", "max_output_tokens": 32000,
+    }, headers={"User-Agent": "codex-cli"})
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "incomplete"
+    assert response.json()["incomplete_details"]["reason"] == "max_output_tokens"
+    assert response.headers["x-localai-finish-class"] == "budget_exhausted"
+    assert response.headers["x-localai-continuation-required"] == "true"
+
+
 def test_responses_stream_maps_tool_call_arguments(client: TestClient) -> None:
     with client.stream("POST", "/v1/responses", json={
         "model": "local",
@@ -1035,3 +1062,35 @@ def test_recent_budget_exhaustion_promotes_agent_tool_retry(
     assert captured["chat"]["max_tokens"] == 8192
     assert second.headers["x-localai-profile"] == "artifact"
     assert second.headers["x-localai-promote-reason"] == "prior_budget_exhausted"
+
+
+@pytest.mark.asyncio
+async def test_trace_finalization_is_idempotent_and_session_aware(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(gw, "_flush_stats", lambda: None)
+
+    async def no_metrics() -> dict[str, Any]:
+        return {}
+
+    monkeypatch.setattr(gw, "_engine_last_request", no_metrics)
+    key = "session_test_idempotent"
+    gw.stats["sessions"].pop(key, None)
+    trace = {
+        "request_id": "req_test_idempotent",
+        "session_fingerprint": key,
+        "agent": "codex",
+        "dialect": "responses",
+        "submitted_at": time.time(),
+        "finish_reason": "length",
+        "input_tokens": 50000,
+        "context_pressure": "warning",
+        "prefix_fingerprint": "prefix-a",
+    }
+    await gw._finish_trace(trace, status="completed")
+    turn_count = gw.stats["sessions"][key]["turn_count"]
+    await gw._finish_trace(trace, status="completed")
+    assert gw.stats["sessions"][key]["turn_count"] == turn_count == 1
+    assert trace["turn_outcome"] == "incomplete"
+    assert trace["continuation_required"] is True
+    gw.stats["sessions"].pop(key, None)

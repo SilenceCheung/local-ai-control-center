@@ -6,7 +6,7 @@
 
 | 项 | 值 |
 |---|---|
-| 版本 | **v0.5.1-agent + production-runtime-hardening** · 2026-08-24 新增上下文真值、协作取消、drain restart、stall watchdog、Prometheus 与客户端版本契约。`dist/Local AI.app` **0.5.1 (23)** ad-hoc（`adhoc,runtime`）。**不可发行** |
+| 版本 | **v0.5.1-agent + long-horizon runtime hardening** · 2026-08-24 新增 64K 生产建议窗口、协议 incomplete 真值、隐私安全会话摘要、上下文/压缩/缓存指标；此前的协作取消、drain restart、stall watchdog 保留。`dist/Local AI.app` **0.5.1 (23)** ad-hoc（`adhoc,runtime`）。**不可发行** |
 | 项目真实路径 | `~/AI/local-ai-control-center`（工作区 `Dflsh/local-ai-control-center` 是符号链接） |
 | Web 后台 | http://127.0.0.1:8787（**随 Local AI.app 会话**；默认 Quit 后释放，非登录常驻） |
 | 模型 API | http://127.0.0.1:8080/v1 · key `local` · 当前 model `Qwen3.8-27B-4bit`（`api.alias`；`alias_auto` 时随 Target 变） |
@@ -32,17 +32,26 @@
 4. 项目**必须**在 `~/AI/`：macOS TCC 拦截 launchd 访问 Desktop（实测 exit 78，`ls` 都会 Operation not permitted）。
 5. **菜单栏 App 消费 `/api`，同时拥有会话生命周期**：打开 App 拉起 8787/8080（不自动加载 27B）；Start 加载模型；Stop 只卸载；**默认 Quit 卸载模型并 bootout 控制面**（Settings 可「退出后保持 API」）。Swift 模型字段必须跟 `backend/api/routes.py` 的 snake_case JSON 对齐（`convertFromSnakeCase`）。构建只能走 `scripts/build_app.sh`。UI 字符串走 `Support/{en,zh-Hans}.lproj/Localizable.strings` + `L10n.t`；**必须显式加载 `.lproj` 包**（`system` 下任意 `zh*` 系统语言 → 简体），禁止只依赖 `Bundle.main` 自动匹配。Web 走 `frontend/src/i18n/`。可选覆盖写入 `config.yaml` 的 `ui.language`（App 在 **Settings** 改语言，菜单栏 Popover 不再放语言选择）。禁止写死 `/Users/<username>/...` 作为项目根。登录项启动的是 **App**，不是无界面 8787。**禁止** `pip install dflash` 覆盖 `dflash-mlx` 的 `dflash serve`。Fast 配方在 Settings：`heretic`（默认）与 `official_dflash2`。模型下载落到 `model_dirs` 里第一个非 HF hub 目录（默认 `~/.lmstudio/models/{org}/{name}`）；换库必须手动选文件夹或把文件夹拖到 Models / Settings General，禁止静默改路径。菜单栏状态图标必须是 **template SF Symbol**。Console 侧栏用 `HStack`+`List`，Models 检查器用页内 `HStack` 分栏，**禁止** `NavigationSplitView` / `HSplitView` / `.inspector` / `.searchable`（macOS 上会在后台线程建 `NSSplitViewController` 并 SIGABRT）。分发目标 Developer ID 公证（`scripts/notarize.sh`，profile `local-ai-notary` 或 `$NOTARY_PROFILE`），**不加 App Sandbox**。多层图标要 Icon Composer + Xcode，当前是单层 icns。
 6. **模型下载所有权与删除边界**：下载页只管理本 App 发起的任务，不能把其他软件下载留下的 `.part` 认领成“已暂停”。旧账本会与磁盘重新对账：外部已完成的 legacy 记录自动退场并触发模型库重扫；本 App 发起但被外部补完的任务标记 `completion_source=disk`。「从列表移除」只删账本；「清理下载残片」只删 `.part` 与 `.download-incomplete`；完整模型整目录删除只允许从「已安装」发起，API 要求 `scope=installed_model` + 精确 `confirm_model_id`。旧 `/models/pull/cancel` 等于暂停。
-7. **8080 是 Agent 开发运行时**，不是聊天转发。协议与版本矩阵见 `docs/AGENT-COMPATIBILITY.md` + `config/agent-contracts.yaml`。网关把 Responses、Anthropic Messages 和 Chat Completions 统一到引擎。上下文按真实 chat template 精确计数，公开上限是 `min(running engine, model, tokenizer)`；当前 tokenizer=262144、运行引擎=131072，故实际 **131072**。另留 512 token 控制余量；超限在占用 Metal 前返回 `context_length_exceeded`，绝不静默删 tool history。配置改了但 Runtime 未重启时仍以 running launch 为准。默认 production 输出 4096，artifact 8192，deep 16384。重启按钮在有活动任务时进入 drain，空闲后再重载；不可观测时拒绝假定空闲。Fast 请求连续 180s 无进展并确认 3 次才自动回退 Safe。DFlash 安装后必须应用 `patches/dflash-mlx-cooperative-cancel.patch`；取消会关闭上游，`ctx.stop()` 在下一个 prefill chunk/decode boundary 生效，但 `hard_cancel=false`、`metal_interrupt=absent`。改网关用 `scripts/restart_gateway.sh`；Runtime 参数/补丁变更用 `/api/runtime/restart-when-idle`。
+7. **8080 是长周期 Agent 开发运行时**，不是聊天转发。协议与版本矩阵见 `docs/AGENT-COMPATIBILITY.md` + `config/agent-contracts.yaml`，运行时设计见 `docs/LONG-HORIZON-AGENT-RUNTIME.md`。上下文按真实 chat template 精确计数：当前物理硬上限 **131072**，但 Agent 日用建议 **65536**、**49152** 触发压缩，保留工具/输出余量；超硬限在占用 Metal 前返回 `context_length_exceeded`，绝不静默删 tool history。所有协议必须如实表达 `length`：Responses=`incomplete`、Anthropic=`max_tokens`、Chat=`finish_reason=length`。网关持久化 24h/128 个不可逆会话摘要，只存 token/缓存/终态，不存 prompt。默认 production 输出 4096，artifact 8192，deep 16384。重启按钮在有活动任务时进入 drain，空闲后再重载；不可观测时拒绝假定空闲。Fast 请求连续 180s 无进展并确认 3 次才自动回退 Safe。DFlash 安装后必须应用 `patches/dflash-mlx-cooperative-cancel.patch`；取消会关闭上游，`ctx.stop()` 在下一个 prefill chunk/decode boundary 生效，但 `hard_cancel=false`、`metal_interrupt=absent`。改网关用 `scripts/restart_gateway.sh`；Runtime 参数/补丁变更用 `/api/runtime/restart-when-idle`。
 
 > **分发决策（2026-08-21）**：Developer ID + 公证继续作为 Track A 主版本，且保持无 Sandbox；Mac App Store 是 Track B 独立架构支线，必须独立 target、bundle id、entitlements、helper、文件权限与发布门禁。不得给 Track A 直接打开 Sandbox。完整边界见 `docs/DISTRIBUTION-STRATEGY.md`。
 
 ## §0 变更日志（倒序）
 
-### 0.0 · 2026-08-24 — Production Runtime Hardening（本轮当前事实）
+### 0.0 · 2026-08-24 — Long-Horizon Agent Runtime（本轮当前事实）
 
 | 主题 | 已落地 | 证据 |
 |---|---|---|
-| 上下文真值 | tokenizer 262144、running engine 131072 → 对外 131072；精确 chat-template count；超限前置 400，不裁历史 | `/api/runtime/context-capabilities`、`/v1/models`、响应头 |
+| 协议终态真值 | Responses `length` → `status=incomplete` / `response.incomplete`；Anthropic → `max_tokens`；Chat 保留 `length` | `backend/compat/{responses,stream,anthropic}.py` + compat/http tests |
+| 上下文治理 | 131K 物理硬限与 64K 建议窗口分离；49K 压缩阈值；Agent snippets 显式配置 | `backend/core/context_window.py` `backend/integrations/agents.py` |
+| 会话健康 | 24h/128 条隐私安全摘要；turn outcome、连续截断、压缩推断、prefix/cache counters | `/gateway/stats` `/metrics`；不保存 prompt/tool output |
+| 诚实签字 | L4/L5 改称 session-stability；没有 2h/8h 证据则 `long_run_signed=false` | `scripts/productivity_matrix.py` |
+
+### 0.1 · 2026-08-24 — Production Runtime Hardening
+
+| 主题 | 已落地 | 证据 |
+|---|---|---|
+| 上下文真值 | tokenizer 262144、running engine 131072；现对 Agent 发布 65536 建议窗口与 49152 压缩阈值，硬限仍为 131072；精确 chat-template count；超硬限前置 400，不裁历史 | `/api/runtime/context-capabilities`、`/v1/models`、响应头 |
 | 取消传播 | 网关主动关闭上游；固定 DFlash patch 在 prefill chunk 检查 `ctx.stop()` | 72058-token probe 在 2048 prefill 时取消：gateway 0.04s、engine 8.53s 清空 |
 | 生命周期 | 重启有负载时 drain；Runtime progress 180s × 3 才判 stall，Fast 自动回退 Safe | `RuntimeManager.restart_when_idle/_watch_progress` |
 | 观测 | 8080 `/metrics` Prometheus；context rejection、queue、cancel counters；不含 prompt/模型路径 | curl smoke |
@@ -941,7 +950,7 @@
 - **Agent 协议**：网关把 `/v1/responses`、`/v1/messages` 译成上游 `/v1/chat/completions`。`tool_choice` 函数指定降为 `auto`。`previous_response_id` 最多记 32 条并原子写入 `data/response_memory.json`，**流式回合必须连 `tool_calls` 一起记**。心跳 `: keepalive` 每 15s，且不得取消上游 `aiter_bytes`。Claude Code/CodeG：规范化 path 里的 `?beta=true` 与双斜杠；提供 `/v1/messages/count_tokens` 与 `/api/hello`；**流式完成前不放引擎锁**；把后置 `system` 折到开头。`sanitize_chat_body` 先 `normalize_message_roles`（`developer`/`instruction`→`system`，`function`→`tool`，未知→`user`）再 `coalesce_system_messages`。Anthropic 429 使用 `type=error` 信封。契约见 `docs/AGENT-CONTRACTS.md`、`backend/tests/test_compat.py`、`test_gateway_http.py`、`test_agent_loop.py`、`test_agent_contracts.py`。生产力签字只认 `docs/AGENT-PRODUCTIVITY-EVIDENCE.md`（v0.5.1-agent = L5）。
 - **`GET /gateway/stats`**：进程内 `stats` + `inflight_requests`。除 queue/duplicate/cancel/budget 外，新增 `context_rejected_total`。`scheduler.hard_cancel=false`、`cooperative_cancel=true`、`metal_interrupt=absent`。8080 `GET /metrics` 提供无 prompt、低基数 Prometheus 指标。
 - **取消**：`POST /gateway/requests/{id}/cancel` 返回 `{ok, hard_cancel:false, cooperative_cancel:true, metal_interrupt:"absent"}`，主动关闭上游；固定 DFlash 补丁在下一个 2048-token prefill chunk 或 decode boundary 检查停止。本轮 72K prompt 短验收为 8.53s engine clear；仍禁止称 Metal 硬停。
-- **预算与任务完成（一类）**：裁 `max_tokens` 时注入 `Local runtime job rules`。inflight/recent 含 `budget_clipped`、`requested_max_tokens`、`finish_class`、`job_kind`。`length` → `budget_exhausted`，独立计数，不进 `errors_total`，并对 Anthropic 诚实返回 `stop_reason=max_tokens`，避免未完成内容被当作自然结束。同一 Agent + 协议 + 前缀在十分钟内发生预算耗尽时，下一次带工具重试自动升到 8192/450 秒 artifact 档。`GET /gateway/stats` 的 `scheduler` 另含 `agent_output_budget` / `production_max_tokens` / `deep_max_tokens`。空目录 `*.html` / `*.py` nomatch 不是网关故障。create-file 类定义在 `backend/job_stability.py`；L6 默认验写 `demo.py`，HTML 只是实例。`agent_output_budget()`：Settings ≥4096 时推荐/artifact=`max(knob,8192)`；普通首轮仍默认 4096。
+- **预算与任务完成（一类）**：裁 `max_tokens` 时注入 `Local runtime job rules`。inflight/recent 含 `budget_clipped`、`requested_max_tokens`、`finish_class`、`turn_outcome`、`job_kind`。`length` → `budget_exhausted/incomplete`，独立计数，不进 `errors_total`；Anthropic 返回 `max_tokens`，Responses 返回 `response.incomplete`，Chat 保留 `length`。同一隐私安全会话在 30 分钟内预算耗尽后，下一次带工具重试自动升到 8192/450 秒 artifact 档。`GET /gateway/stats` 另含 24h/128 条无正文会话摘要，以及 context/compaction/prefix/cache counters。空目录 `*.html` / `*.py` nomatch 不是网关故障。create-file 类定义在 `backend/job_stability.py`；L6 默认验写 `demo.py`，HTML 只是实例。`agent_output_budget()`：Settings ≥4096 时推荐/artifact=`max(knob,8192)`；普通首轮仍默认 4096。
 
 ## §3 排障
 

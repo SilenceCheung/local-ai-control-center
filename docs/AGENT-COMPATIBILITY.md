@@ -14,11 +14,13 @@ contract gate. Run `scripts/check_agent_contracts.py` after upgrading a CLI.
 Version drift does not automatically mean failure, but it requires rerunning
 `scripts/productivity_matrix.py` before claiming compatibility.
 
-The model limit exposed to clients is computed at runtime as the smallest of
-the engine, model, and tokenizer limits. For the current Qwen3.8 recipe this is
-131072 tokens, despite the tokenizer advertising 262144. The gateway counts
-the rendered chat template and rejects oversized turns before they occupy the
-single Metal slot. It never silently removes tool history.
+The hard model limit is computed at runtime as the smallest of the engine,
+model, and tokenizer limits. For the current Qwen3.8 recipe it is 131072 tokens,
+despite the tokenizer advertising 262144. `/v1/models.context_window` is the
+65536 production recommendation and `hard_context_window` is the physical
+ceiling; agents should compact at 49152. The gateway counts the rendered chat
+template and rejects turns above the hard limit before they occupy the single
+Metal slot. It never silently removes tool history.
 
 For user-run long validation:
 
@@ -27,6 +29,7 @@ For user-run long validation:
 .venv/bin/python scripts/soak_production.py --hours 8
 ```
 
-These tests are intentionally not run during normal builds. A result file under
-`data/soak/` is evidence only for the exact build, model files, recipe, and
-client versions that produced it.
+These tests are intentionally not run during normal builds. They grow three
+protocol sessions, verify response semantics, exercise the compaction signal,
+and record the commit/model/context contract. A result under `data/soak/` signs
+long-run readiness only when it passed on the exact current commit and alias.

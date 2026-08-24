@@ -63,6 +63,8 @@ def test_context_capability_uses_smallest_proven_limit(monkeypatch, tmp_path):
     })
     assert result["effective_context_tokens"] == 131072
     assert result["model_context_tokens"] == 262144
+    assert result["recommended_context_tokens"] == 65536
+    assert result["compaction_trigger_tokens"] == 49152
 
 
 def test_context_admission_never_silently_truncates(monkeypatch):
@@ -84,6 +86,27 @@ def test_context_admission_never_silently_truncates(monkeypatch):
         context.admit_request_context({"messages": [], "max_tokens": 100}, {})
     assert error.value.details["required_tokens"] == 1050
     assert error.value.details["history_truncated"] is False
+
+
+def test_context_pressure_is_soft_and_does_not_truncate(monkeypatch):
+    from backend.core import context_window as context
+
+    monkeypatch.setattr(
+        context, "count_chat_tokens", lambda chat, cfg=None: (50000, "exact_chat_template")
+    )
+    monkeypatch.setattr(context, "context_capabilities", lambda cfg=None: {
+        "effective_context_tokens": 131072,
+        "recommended_context_tokens": 65536,
+        "compaction_trigger_tokens": 49152,
+        "context_warning_tokens": 45875,
+        "context_critical_tokens": 58982,
+        "reserve_tokens": 512,
+    })
+    details = context.admit_request_context({"messages": [], "max_tokens": 4096}, {})
+    assert details["accepted"] is True
+    assert details["context_pressure"] == "warning"
+    assert details["compaction_recommended"] is True
+    assert details["history_truncated"] is False
 
 
 def test_context_truth_prefers_running_launch_over_pending_config(monkeypatch, tmp_path):

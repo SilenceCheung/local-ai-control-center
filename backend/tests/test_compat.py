@@ -108,6 +108,35 @@ def test_chat_sse_maps_to_responses_text_events():
     assert "response.completed" in joined
 
 
+def test_responses_length_is_truthfully_incomplete():
+    response = chat_to_responses({
+        "id": "chatcmpl_partial",
+        "model": "local",
+        "choices": [{
+            "finish_reason": "length",
+            "message": {"role": "assistant", "content": "partial"},
+        }],
+    })
+    assert response["status"] == "incomplete"
+    assert response["incomplete_details"] == {"reason": "max_output_tokens"}
+    assert response["output"][0]["status"] == "incomplete"
+
+
+def test_responses_stream_length_emits_incomplete_not_completed():
+    mapper = ResponsesStreamMapper(model="local", response_id="resp_partial")
+    chunk = (
+        b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
+        b'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\n'
+        b"data: [DONE]\n\n"
+    )
+    events, rest = map_chat_sse_chunk_to_responses(chunk, mapper, b"")
+    assert rest == b""
+    joined = b"".join(events).decode()
+    assert "response.incomplete" in joined
+    assert '"reason":"max_output_tokens"' in joined
+    assert "response.completed" not in joined
+
+
 def test_previous_response_id_prepends_cached_turn():
     store = ResponseMemory()
     store.put("resp_1", {
@@ -339,6 +368,9 @@ def test_agent_catalog_lists_grok_and_native_claude():
     assert "grok" in rows
     assert rows["claude-code"]["instruction_key"] == "agent.guide.claude_code"
     assert "CLAUDE_CODE_MAX_OUTPUT_TOKENS=" in (rows["claude-code"].get("config_snippet") or "")
+    assert "CLAUDE_CODE_AUTO_COMPACT_WINDOW=" in (rows["claude-code"].get("config_snippet") or "")
+    assert "model_auto_compact_token_limit" in (rows["codex"].get("config_snippet") or "")
+    assert rows["opencode"]["config"]["context_window"] <= 65536
     assert 1024 <= int(rows["claude-code"]["instruction_args"]["budget"]) <= 16384
     assert rows["claude-code"].get("not_supported_natively") is not True
     assert "/v1" not in rows["claude-code"]["config"]["base_url"] or rows["claude-code"]["config"]["base_url"].endswith(":8080")

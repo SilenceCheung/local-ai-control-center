@@ -224,6 +224,8 @@ class ResponsesStreamMapper:
             return []
         self.finished = True
         events: list[bytes] = []
+        incomplete = self.finish_reason == "length"
+        item_status = "incomplete" if incomplete else "completed"
         if self.text_open:
             events.append(sse_bytes("response.output_text.done", {
                 "type": "response.output_text.done",
@@ -243,7 +245,7 @@ class ResponsesStreamMapper:
                 "item": {
                     "id": self.msg_id,
                     "type": "message",
-                    "status": "completed",
+                    "status": item_status,
                     "role": "assistant",
                     "content": [{"type": "output_text", "text": self.text}],
                 },
@@ -268,7 +270,7 @@ class ResponsesStreamMapper:
             }))
         output: list[dict[str, Any]] = []
         if self.text:
-            output.append(_text_item(self.text))
+            output.append(_text_item(self.text, status=item_status))
             output[-1]["id"] = self.msg_id
         for idx, slot in sorted(self.tools.items()):
             output.append({
@@ -284,16 +286,19 @@ class ResponsesStreamMapper:
             "object": "response",
             "created_at": self.created_at,
             "model": self.model,
-            "status": "completed",
+            "status": "incomplete" if incomplete else "completed",
             "output": output,
             "output_text": self.text,
         }
         if self.usage:
             completed["usage"] = _usage(self.usage)
+        if incomplete:
+            completed["incomplete_details"] = {"reason": "max_output_tokens"}
         if self.finish_reason:
             completed["finish_reason"] = self.finish_reason
-        events.append(sse_bytes("response.completed", {
-            "type": "response.completed",
+        terminal_event = "response.incomplete" if incomplete else "response.completed"
+        events.append(sse_bytes(terminal_event, {
+            "type": terminal_event,
             "response": completed,
         }))
         return events

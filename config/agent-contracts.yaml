@@ -1,5 +1,16 @@
-schema_version: 1
+schema_version: 2
 gateway_origin: http://127.0.0.1:8080
+runtime_contract:
+  hard_context_tokens: 131072
+  recommended_context_tokens: 65536
+  compaction_trigger_tokens: 49152
+  production_output_tokens: 4096
+  artifact_output_tokens: 8192
+  deep_output_tokens: 16384
+  completion_truth:
+    chat_completions: finish_reason_length
+    openai_responses: response_incomplete
+    anthropic_messages: stop_reason_max_tokens
 clients:
   codex:
     command: codex

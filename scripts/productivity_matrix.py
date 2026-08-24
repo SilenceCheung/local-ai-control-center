@@ -25,6 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from backend.core.config import load_config  # noqa: E402
 from backend.core.state import read_state  # noqa: E402
+from backend.core.runtime_identity import runtime_identity  # noqa: E402
 from backend.job_stability import JOB_CASES, judge_landed, live_cases  # noqa: E402
 
 GATEWAY = "http://127.0.0.1:8080"
@@ -787,7 +788,9 @@ def _md(report: dict[str, Any]) -> str:
         "",
         f"- signed_through: `{report['signed_through']}`",
         f"- v0.5.1-agent eligible: `{report['v051_eligible']}`",
+        f"- session-stability gate: `{report['session_stability_signed']}`",
         f"- long-run signed: `{report['long_run_signed']}`",
+        f"- long-run evidence: `{report.get('long_run_evidence') or 'none'}`",
         f"- hard cancel: `{(report.get('levels') or {}).get('L5', {}).get('hard_cancel', 'not_claimed')}`",
         f"- create-file job class (L6): `{report.get('artifact_signed')}`",
         "",
@@ -855,7 +858,36 @@ def main() -> int:
         and installed_pass
         and not l3_fail
     )
-    long_run = levels["L4"]["status"] == "pass" and levels["L5"]["status"] == "pass"
+    session_stability = (
+        levels["L4"]["status"] == "pass" and levels["L5"]["status"] == "pass"
+    )
+    # L4/L5 are deterministic short gates. Only a user-run 2h/8h soak from
+    # this exact commit and alias may sign long-run readiness.
+    long_run_evidence = None
+    try:
+        commit = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True,
+            text=True, timeout=5, check=True,
+        ).stdout.strip()
+        current_runtime_fingerprint = runtime_identity().get("fingerprint")
+        candidates = sorted((ROOT / "data" / "soak").glob("production-*h-*.json"), reverse=True)
+        for candidate in candidates:
+            payload = json.loads(candidate.read_text(encoding="utf-8"))
+            if (
+                payload.get("passed") is True
+                and float(payload.get("requested_hours") or 0) >= 2
+                and payload.get("git_commit") == commit
+                and payload.get("alias") == _alias()
+                and (payload.get("runtime_identity") or {}).get("fingerprint")
+                == current_runtime_fingerprint
+                and int(payload.get("semantic_failures") or 0) == 0
+                and int(payload.get("client_compactions") or 0) > 0
+            ):
+                long_run_evidence = str(candidate.relative_to(ROOT))
+                break
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError, json.JSONDecodeError):
+        long_run_evidence = None
+    long_run = long_run_evidence is not None
     report = {
         "alias": _alias(),
         "runtime_status": "running" if runtime_up else "down",
@@ -863,7 +895,9 @@ def main() -> int:
         "clients": l3_clients,
         "signed_through": signed,
         "v051_eligible": v051,
+        "session_stability_signed": session_stability,
         "long_run_signed": long_run,
+        "long_run_evidence": long_run_evidence,
         "all_p0_missing": all_missing,
         "artifact_signed": levels["L6"]["status"] == "pass",
     }
@@ -872,7 +906,9 @@ def main() -> int:
         "ok": levels["L1"]["status"] == "pass",
         "signed_through": signed,
         "v051_eligible": v051,
+        "session_stability_signed": session_stability,
         "long_run_signed": long_run,
+        "long_run_evidence": long_run_evidence,
         "artifact_signed": levels["L6"]["status"] == "pass",
         "out": str(OUT),
     }, ensure_ascii=False))

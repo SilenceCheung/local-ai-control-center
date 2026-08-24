@@ -1,6 +1,6 @@
 # Agent productivity evidence
 
-Date: 2026-08-23
+Date: 2026-08-24
 Alias: `Qwen3.8-27B-4bit`
 Runtime: `running`
 
@@ -14,7 +14,7 @@ This file is the only live signature. `docs/PRODUCTION-AGENT-VALIDATION.md` and 
 | L3 | pass |  |
 | L4 | pass | 20 serial completions is a session-stability gate, not a production signature. |
 | L5 | pass | queued/prefill/decode cancel measured. Metal 10s hard stop is not claimed. |
-| L6 | pass | 3/3 create-file cases landed |
+| L6 | pass | 1/1 create-file cases landed |
 
 ## P0 clients
 
@@ -28,7 +28,7 @@ This file is the only live signature. `docs/PRODUCTION-AGENT-VALIDATION.md` and 
       "passed": true,
       "tail": "....                                                                     [100%]\n4 passed in 0.00s\n"
     },
-    "tail": ":0,\"web_fetch_requests\":0},\"service_tier\":\"standard\",\"cache_creation\":{\"ephemeral_1h_input_tokens\":0,\"ephemeral_5m_input_tokens\":0},\"inference_geo\":\"\",\"iterations\":[],\"speed\":\"standard\"},\"modelUsage\":{\"Qwen3.8-27B-4bit\":{\"inputTokens\":28255,\"outputTokens\":1256,\"cacheReadInputTokens\":0,\"cacheCreationInputTokens\":0,\"webSearchRequests\":0,\"costUSD\":0.103605,\"contextWindow\":200000,\"maxOutputTokens\":32000}},\"permission_denials\":[],\"fast_mode_state\":\"off\",\"uuid\":\"6fbea8a7-a2ad-41ae-930c-d637ce208171\"}\n"
+    "tail": ":0,\"web_fetch_requests\":0},\"service_tier\":\"standard\",\"cache_creation\":{\"ephemeral_1h_input_tokens\":0,\"ephemeral_5m_input_tokens\":0},\"inference_geo\":\"\",\"iterations\":[],\"speed\":\"standard\"},\"modelUsage\":{\"Qwen3.8-27B-4bit\":{\"inputTokens\":28241,\"outputTokens\":1268,\"cacheReadInputTokens\":0,\"cacheCreationInputTokens\":0,\"webSearchRequests\":0,\"costUSD\":0.103743,\"contextWindow\":200000,\"maxOutputTokens\":32000}},\"permission_denials\":[],\"fast_mode_state\":\"off\",\"uuid\":\"b88a0fd9-1510-4360-a7ff-567471426ca3\"}\n"
   },
   "codex": {
     "status": "pass",
@@ -39,7 +39,7 @@ This file is the only live signature. `docs/PRODUCTION-AGENT-VALIDATION.md` and 
       "passed": true,
       "tail": "....                                                                     [100%]\n4 passed in 0.00s\n"
     },
-    "tail": "39fb443d4..f036a964660913fc09ceec13e9d697c14756463a\n--- a/pricing.py\n+++ b/pricing.py\n@@ -2,4 +2,4 @@\n \n \n def line_total(qty: float, unit_price: float) -> float:\n-    raise NotImplementedError(\"implement line_total\")\n+    return qty * unit_price\ndiff --git a/sku.py b/sku.py\nindex e2840382678743a3ae53f98ab43a62c67d9dbe96..197697dbad579cfc784a84ec8f7085d0f6d387b8\n--- a/sku.py\n+++ b/sku.py\n@@ -2,4 +2,4 @@\n \n \n def normalize_sku(code: str) -> str:\n-    return code\n+    return code.strip().upper()\n\n"
+    "tail": "d: Environment variable GITHUB_PAT_TOKEN for MCP server 'github' is not set\n2026-08-24T01:38:28.798341Z  WARN codex_mcp::rmcp_client: failed to initialize MCP client during shutdown: MCP startup failed: handshaking with MCP server failed: Send message error Transport [rmcp::transport::worker::WorkerTransport<rmcp::transport::streamable_http_client::StreamableHttpClientWorker<codex_rmcp_client::http_client_adapter::StreamableHttpClientAdapter>>] error: Auth required, when send initialize request\n"
   },
   "grok": {
     "status": "pass",
@@ -50,7 +50,7 @@ This file is the only live signature. `docs/PRODUCTION-AGENT-VALIDATION.md` and 
       "passed": true,
       "tail": "....                                                                     [100%]\n4 passed in 0.00s\n"
     },
-    "tail": "\n- `sku.py` — `normalize_sku` now returns `code.strip().upper()`.\n- `pricing.py` — `line_total` returns `qty * unit_price` (was `NotImplementedError`).\n- `inventory.py` — `reserve` raises `ValueError(\"insufficient stock\")` when `qty > available`, before mutating the stock dict (so the stock stays at 2 in the test).\n- `checkout.py` — `average_line` raises `ValueError(\"count must not be zero\")` when `count == 0`.\n\n`uv run --with pytest pytest -q test_yard.py` → `4 passed`. No tests were modified.\n"
+    "tail": "nged\n\u001b[2m2026-08-24T01:39:45.390707Z\u001b[0m \u001b[33m WARN\u001b[0m Failed to fetch models: Auth(\"No auth credentials for cli-chat-proxy\")\n\u001b[2m2026-08-24T01:39:45.390801Z\u001b[0m \u001b[33m WARN\u001b[0m model refresh failed, leaving existing models unchanged\n\u001b[2m2026-08-24T01:39:45.390861Z\u001b[0m \u001b[33m WARN\u001b[0m Execution failed after 5 attempts\n\u001b[2m2026-08-24T01:39:49.306874Z\u001b[0m \u001b[33m WARN\u001b[0m Resident session actor exited unexpectedly; reaping as DeadFailed \u001b[3msession_id\u001b[0m\u001b[2m=\u001b[0m01a0316b-4bd5-7422-87fa-f2e910028bcb\n"
   },
   "opencode": {
     "status": "pass",
@@ -61,7 +61,7 @@ This file is the only live signature. `docs/PRODUCTION-AGENT-VALIDATION.md` and 
       "passed": true,
       "tail": "....                                                                     [100%]\n4 passed in 0.00s\n"
     },
-    "tail": "ut.py:5-6` — `average_line` raises `ValueError(\\\"count must not be zero\\\")` when `count == 0`\",\"time\":{\"start\":1787492794618,\"end\":1787492796623}}}\n{\"type\":\"step_finish\",\"timestamp\":1787492796629,\"sessionID\":\"ses_fd1215f17ffeTWnludxkNNqjiv\",\"part\":{\"id\":\"prt_02edf88d0001VIU44Dg1gQ2HFl\",\"reason\":\"stop\",\"messageID\":\"msg_02edf7f20001tWdZ2w7dtVl0w7\",\"sessionID\":\"ses_fd1215f17ffeTWnludxkNNqjiv\",\"type\":\"step-finish\",\"tokens\":{\"input\":0,\"output\":0,\"reasoning\":0,\"cache\":{\"write\":0,\"read\":0}},\"cost\":0}}\n"
+    "tail": "ut.py:5-6` — `average_line` raises `ValueError(\\\"count must not be zero\\\")` when `count == 0`\",\"time\":{\"start\":1787535643541,\"end\":1787535647044}}}\n{\"type\":\"step_finish\",\"timestamp\":1787535647052,\"sessionID\":\"ses_fce937490ffesHIgMEwpFJT77N\",\"part\":{\"id\":\"prt_0316d6146001nDwFy9LfRMtIm9\",\"reason\":\"stop\",\"messageID\":\"msg_0316d5029001p3RxqpvUao9XLD\",\"sessionID\":\"ses_fce937490ffesHIgMEwpFJT77N\",\"type\":\"step-finish\",\"tokens\":{\"input\":0,\"output\":0,\"reasoning\":0,\"cache\":{\"write\":0,\"read\":0}},\"cost\":0}}\n"
   }
 }
 
@@ -80,22 +80,22 @@ This file is the only live signature. `docs/PRODUCTION-AGENT-VALIDATION.md` and 
     "phase": "queued",
     "status": "pass",
     "cancel_ok": true,
-    "queued_id": "req_80e22e9575794bde",
-    "occupant_id": "req_ef57a87cec6247d3",
+    "queued_id": "req_48ad4df5414044cd",
+    "occupant_id": "req_f8f58608b22544fd",
     "occupant_survived": true,
     "waiter_status": 409,
     "waiter_code": "request_cancelled",
-    "slot_clear_s": 0.006,
-    "cancel_to_clear_s": 0.098,
+    "slot_clear_s": 0.016,
+    "cancel_to_clear_s": 0.122,
     "hard_enough": true
   },
   "prefill": {
     "phase": "prefill",
     "status": "slow",
     "cancel_ok": true,
-    "request_id": "req_ee386021f166400c",
-    "slot_clear_s": 52.082,
-    "cancel_to_clear_s": 52.091,
+    "request_id": "req_a9220904446a4602",
+    "slot_clear_s": 54.009,
+    "cancel_to_clear_s": 54.025,
     "engine_busy": true,
     "hard_enough": false,
     "note": "20K unique prefix; Metal 10s hard stop is not claimed if status=slow."
@@ -104,9 +104,9 @@ This file is the only live signature. `docs/PRODUCTION-AGENT-VALIDATION.md` and 
     "phase": "decode",
     "status": "pass",
     "cancel_ok": true,
-    "request_id": "req_ea91c73605ac4d86",
-    "slot_clear_s": 8.538,
-    "cancel_to_clear_s": 8.548,
+    "request_id": "req_d6ccb9a7f6e945d9",
+    "slot_clear_s": 7.965,
+    "cancel_to_clear_s": 7.988,
     "engine_busy": true,
     "hard_enough": false,
     "note": "Cancel after first SSE chunk. Metal 10s hard stop is not claimed if status=slow."

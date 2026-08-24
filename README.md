@@ -8,6 +8,7 @@
 - **Agent-ready gateway**：同时兼容 Chat Completions、Responses 和 Anthropic Messages / Tool Use。
 - **Fast / Safe 双模式**：DFlash2 加速不可用时可回退 Target-only，Agent 端点和模型别名不变。
 - **生产力保护**：精确上下文准入、有界队列、协作取消、空闲重启、stall 回退、Prometheus、缓存命中与请求关联均可观测。
+- **长任务控制面**：可选任务 ID、持久检查点、显式续跑、验收门禁和非流式幂等重放；模型自然停笔不再等同于项目完成。
 
 ## 实机预览
 
@@ -32,7 +33,7 @@ DFlash2 不是替换 Qwen3.8 的另一个聊天模型。Draft 会并行提出一
 | 18,053-token 首次前缀 | 32.36 s prefill | 从未出现过的 20K 级前缀仍然昂贵，DFlash 不会消除冷 prefill |
 | 相同前缀热请求 | 0.198–0.205 s prefill | 恢复约 18K token 后，稳定 system prompt / tool schema 的收益非常明显 |
 
-这些数字是 2026-08-21 的真实能力快照，用于说明性能边界，**不是发布 SLO**。2026-08-24 加固后，网关按真实 chat template 计数；当前 tokenizer 允许 262K、运行引擎配置 131K，所以对 Agent 公布并执行 131K，而不是盲信模型标签。72K prompt 的短 prefill 取消验收为 gateway 0.04s / engine 8.53s 清空，但仍是 cooperative cancel，不是 Metal kernel interrupt。2h/8h soak 留给用户按同一 build 线下执行，当前未宣称通过。见 [`docs/AGENT-COMPATIBILITY.md`](docs/AGENT-COMPATIBILITY.md) 与 [`docs/P0-P2-PRODUCTION-READINESS.md`](docs/P0-P2-PRODUCTION-READINESS.md)。
+这些数字是 2026-08-21 的真实能力快照，用于说明性能边界，**不是发布 SLO**。2026-08-24 加固后，网关按真实 chat template 计数；当前 tokenizer 允许 262K、运行引擎配置 131K，但对 Agent 公布 64K 日用建议窗口、49K 压缩阈值，并单独保留 131K 物理硬限。72K prompt 的短 prefill 取消验收为 gateway 0.04s / engine 8.53s 清空，但仍是 cooperative cancel，不是 Metal kernel interrupt。2h/8h soak 留给用户按同一 build 线下执行，当前未宣称通过。见 [`docs/AGENT-COMPATIBILITY.md`](docs/AGENT-COMPATIBILITY.md) 与 [`docs/P0-P2-PRODUCTION-READINESS.md`](docs/P0-P2-PRODUCTION-READINESS.md)。
 
 ## Architecture
 
@@ -172,6 +173,25 @@ Model    : Qwen3.8-27B-4bit   # 总览 / API 页可改；旧名 qwen3.8-27b-loca
 客户端版本升级后先运行 `.venv/bin/python scripts/check_agent_contracts.py`。长时间稳定性由用户按需运行 `.venv/bin/python scripts/soak_production.py --hours 2` 或 `--hours 8`；脚本不会被安装或构建流程自动触发。
 
 Tool Calling 已真实验证：模型输出标准 `tool_calls` + 合法 JSON 参数 + `finish_reason: "tool_calls"`（Benchmark → Tool Calling Probe 可随时复测）。
+
+### 可选：长任务契约
+
+普通 Agent 请求不受影响。需要跨中断恢复和最终验收时，先调用 `POST /gateway/tasks`
+建立任务，再为模型请求携带 `X-LocalAI-Task-ID`。网关会把 `tool_calls`、`length`、取消、
+自然停止分别记录为 `waiting_tool`、`waiting_continuation`、`interrupted`、`verifying`；
+只有 `POST /gateway/tasks/{id}/complete` 的全部验收条件通过后才会进入 `completed`。
+
+检查点只保存文件路径和 evidence digest，不保存 prompt、工具输出或测试日志。内置 referee
+只检查显式白名单工作区内的文件存在、大小或 SHA-256；不会从 HTTP API 执行任意 shell。
+其他仓库需先加入 `agent_runtime.task_workspace_roots`。
+
+非流式请求还可携带 `X-LocalAI-Idempotency-Key`：同进程、30 分钟内重试直接重放原响应；
+网关重启或结果被淘汰后返回 `idempotency_result_unavailable`，不会把可能有副作用的回合
+悄悄再跑一次。流式请求使用任务检查点恢复，不伪造整条 SSE 重放。
+
+任务控制也可使用 `local-ai task create|list|status|checkpoint|resume|cancel|verify|complete`。
+`create` 读取 manifest JSON，checkpoint/verify/complete 读取独立 JSON，适合 Agent wrapper 或 CI
+在不修改业务仓库内容的情况下接入。完整契约见 [`docs/TASK-SUPERVISOR.md`](docs/TASK-SUPERVISOR.md)。
 
 ## Benchmark
 

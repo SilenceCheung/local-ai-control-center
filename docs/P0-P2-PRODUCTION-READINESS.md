@@ -1,6 +1,6 @@
 # P0–P2 Production Readiness
 
-更新：2026-08-24。已落地 production-runtime-hardening 与长周期 Agent 运行时第一阶段：上下文真值/精确准入、建议 64K 生产窗口、协议 incomplete 真值、会话摘要、协作取消、drain restart、progress watchdog、Prometheus、客户端版本矩阵。完整设计见 `docs/LONG-HORIZON-AGENT-RUNTIME.md`。本轮没有执行 2h/8h soak，不能借短 smoke 或历史 L4 扩大长期签字。
+更新：2026-08-24。已落地 production-runtime-hardening、长周期 Agent 运行时与持久任务控制面：上下文真值/精确准入、建议 64K 生产窗口、协议 incomplete 真值、会话摘要、task ledger/checkpoint/referee、非流式幂等重放、协作取消、drain restart、progress watchdog、Prometheus、客户端版本矩阵。完整设计见 `docs/LONG-HORIZON-AGENT-RUNTIME.md`。本轮没有执行 2h/8h soak，不能借短 smoke 或历史 L4 扩大长期签字。
 
 ## 1. 生产目标
 
@@ -14,6 +14,7 @@
 - 131K 是物理硬上限，不再作为日用目标直接提供给 Agent；默认建议 64K、49K 触发压缩，保留工具和输出余量。网关只发出压力信号，不静默裁剪工具历史。
 - 单 MLX 槽、最多 2 个等待、等待默认 300 秒（与 production deadline 对齐，并可继承占槽剩余截止）；过载返回可区分的 `local_queue_full` / `local_queue_timeout`。
 - 完全相同的活动请求返回 HTTP 409 `duplicate_inflight`，不会因客户端 retry 再排一份。
+- 显式 task ID 把一个项目任务与单次模型 turn 分离；`stop` 仅进入 verifying，文件/外部 referee 全部通过后才能 completed。非流式幂等 key 可短期重放原结果，重启后拒绝盲目重复执行。
 - 300 秒 deadline；活动请求可从 App 或 API 取消。
 
 深度分析必须显式发送 `X-LocalAI-Profile: deep`，上限 16384、deadline 900 秒。它不是 Agent 日常默认值。
@@ -37,7 +38,8 @@
 | App 活动请求观测与取消 | 代码完成、Swift build 通过 | 每 2 秒刷新；显示 Agent、输入、工具、预算、elapsed、cache |
 | App 错误真相与恢复 | 代码完成、Swift 4/4 通过 | schema 错误显示 endpoint/字段且不冒充离线；健康轮询清旧错误；页面局部错误不污染 Runtime popover |
 | 协作取消 | **代码完成、短真机通过** | 关闭 upstream + DFlash prefill boundary 检查。72K prompt 在 2048 prefill 取消：gateway 0.04s / engine 8.53s 清空。仍不宣称 Metal interrupt |
-| 上下文精确准入 | **代码完成、真机通过** | tokenizer 262K、running engine 131K → 对外/执行 131K；exact chat template count；超限不占槽且不裁 tool history |
+| 上下文精确准入 | **代码完成、真机通过** | tokenizer 262K、running engine hard limit 131K；对 Agent 发布 64K 建议窗口/49K 压缩阈值；exact chat template count；超硬限不占槽且不裁 tool history |
+| 持久任务 / 验收 / 幂等 | **代码完成、自动测试通过** | task ledger、checkpoint/resume、final_candidate→verifying、file/external referee；非流式 replay/conflict/restart-safe failure；流式明确走 checkpoint |
 | Drain / stall recovery | **代码完成、自动测试通过** | 有负载的 restart 等 idle；180s 无进展 × 3 才 Fast→Safe，避免误杀正常 prefill |
 | Prometheus / 版本矩阵 | **代码完成、smoke 通过** | 8080 `/metrics`；四家 P0 本机版本无 drift |
 | 27B Agent soak | 2026-08-23 真机 L0–L5 通过 | `scripts/productivity_matrix.py` → `signed_through=L5`。P0：Claude/`ccb`、Codex、Grok、OpenCode 各 yard 4/4。Codex 首轮因 `role: developer` 撞引擎 404，sanitize 映射后复测通过。硬 Metal 取消仍未宣称 |

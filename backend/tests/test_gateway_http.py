@@ -16,6 +16,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 import backend.gateway as gw
+import backend.task_supervisor as task_mod
+from backend.task_supervisor import TaskSupervisor
 
 
 class FakeUpstream:
@@ -126,9 +128,17 @@ def captured() -> dict[str, Any]:
 @pytest.fixture(autouse=True)
 def _reset_engine_lock() -> Iterator[None]:
     gw._chat_lock = asyncio.Lock()
+    gw._idempotent_results.clear()
+    gw.stats["idempotency_records"] = {}
+    gw.stats["recent_requests"] = [
+        row for row in (gw.stats.get("recent_requests") or [])
+        if not row.get("idempotency_key_fingerprint")
+    ]
     yield
     gw._chat_lock = asyncio.Lock()
     gw._inflight.clear()
+    gw._idempotent_results.clear()
+    gw.stats["idempotency_records"] = {}
     gw.stats["scheduler"]["active"] = 0
     gw.stats["scheduler"]["waiting"] = 0
 
@@ -1094,3 +1104,133 @@ async def test_trace_finalization_is_idempotent_and_session_aware(
     assert trace["turn_outcome"] == "incomplete"
     assert trace["continuation_required"] is True
     gw.stats["sessions"].pop(key, None)
+
+
+def test_task_contract_tracks_turn_and_requires_verified_completion(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path,
+) -> None:
+    monkeypatch.setattr(task_mod, "_allowed_roots", lambda: [tmp_path.resolve()])
+    supervisor = TaskSupervisor(tmp_path / "task-ledger.json")
+    monkeypatch.setattr(gw, "_task_supervisor", supervisor)
+
+    created = client.post("/gateway/tasks", json={
+        "task_id": "task_http_delivery",
+        "workspace_root": str(tmp_path),
+        "acceptance_criteria": [
+            {"id": "artifact", "kind": "file_min_bytes", "path": "done.txt", "min_bytes": 2},
+            {"id": "tests", "kind": "external", "label": "automated tests"},
+        ],
+    })
+    assert created.status_code == 201, created.text
+
+    turn = client.post("/v1/responses", json={
+        "model": "local", "input": "finish the task", "max_output_tokens": 64,
+    }, headers={"X-LocalAI-Task-ID": "task_http_delivery"})
+    assert turn.status_code == 200, turn.text
+    assert turn.headers["x-localai-task-id"] == "task_http_delivery"
+    assert turn.headers["x-localai-task-state"] == "verifying"
+    assert turn.headers["x-localai-task-completion-verified"] == "false"
+
+    blocked = client.post("/gateway/tasks/task_http_delivery/complete", json={
+        "reports": [{"criterion_id": "tests", "status": "passed", "evidence": "tests passed"}],
+    })
+    assert blocked.status_code == 409
+    (tmp_path / "done.txt").write_text("ok", encoding="utf-8")
+    completed = client.post("/gateway/tasks/task_http_delivery/complete", json={
+        "reports": [{"criterion_id": "tests", "status": "passed", "evidence": "tests passed"}],
+    })
+    assert completed.status_code == 200, completed.text
+    assert completed.json()["state"] == "completed"
+    assert completed.json()["completion_verified"] is True
+
+
+def test_header_task_can_be_adopted_and_checkpointed(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path,
+) -> None:
+    monkeypatch.setattr(task_mod, "_allowed_roots", lambda: [tmp_path.resolve()])
+    monkeypatch.setattr(gw, "_task_supervisor", TaskSupervisor(tmp_path / "task-ledger.json"))
+    turn = client.post("/v1/chat/completions", json={
+        "model": "local", "messages": [{"role": "user", "content": "continue"}],
+    }, headers={"X-LocalAI-Task-ID": "task_adopt_http"})
+    assert turn.status_code == 200
+
+    contract = client.put("/gateway/tasks/task_adopt_http/contract", json={
+        "acceptance_criteria": [{"id": "referee", "kind": "external", "label": "CI"}],
+    })
+    assert contract.status_code == 200, contract.text
+    checkpoint = client.post("/gateway/tasks/task_adopt_http/checkpoints", json={
+        "kind": "test", "status": "passed", "evidence": "secret log contents",
+    })
+    assert checkpoint.status_code == 200
+    serialized = (tmp_path / "task-ledger.json").read_text(encoding="utf-8")
+    assert "secret log contents" not in serialized
+    cancelled = client.post("/gateway/tasks/task_adopt_http/cancel")
+    assert cancelled.status_code == 200
+    assert cancelled.json()["state"] == "cancelled"
+    blocked = client.post("/v1/chat/completions", json={
+        "model": "local", "messages": [{"role": "user", "content": "should not run"}],
+    }, headers={"X-LocalAI-Task-ID": "task_adopt_http"})
+    assert blocked.status_code == 409
+    resumed = client.post("/gateway/tasks/task_adopt_http/resume")
+    assert resumed.status_code == 200
+    assert resumed.json()["state"] == "active"
+
+
+def test_nonstream_idempotency_replays_without_second_model_call(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = 0
+
+    async def counted_upstream(_chat: dict[str, Any]) -> FakeUpstream:
+        nonlocal calls
+        calls += 1
+        return FakeUpstream(payload=TEXT_PAYLOAD)
+
+    monkeypatch.setattr(gw, "_upstream_chat", counted_upstream)
+    body = {"model": "local", "messages": [{"role": "user", "content": "idempotent"}]}
+    headers = {"X-LocalAI-Idempotency-Key": "idem-http-replay"}
+    first = client.post("/v1/chat/completions", json=body, headers=headers)
+    second = client.post("/v1/chat/completions", json=body, headers=headers)
+    assert first.status_code == second.status_code == 200
+    assert first.json() == second.json()
+    assert calls == 1
+    assert second.headers["x-localai-idempotent-replay"] == "true"
+    assert second.headers["x-localai-original-request-id"] == first.headers["x-localai-request-id"]
+
+
+def test_idempotency_key_conflict_and_restart_safe_failure(client: TestClient) -> None:
+    headers = {"X-LocalAI-Idempotency-Key": "idem-http-conflict"}
+    first = client.post("/v1/responses", json={"model": "local", "input": "one"}, headers=headers)
+    assert first.status_code == 200
+    conflict = client.post("/v1/responses", json={"model": "local", "input": "two"}, headers=headers)
+    assert conflict.status_code == 409
+    assert conflict.json()["error"]["code"] == "idempotency_key_conflict"
+
+    gw._idempotent_results.clear()
+    unavailable = client.post(
+        "/v1/responses", json={"model": "local", "input": "one"}, headers=headers,
+    )
+    assert unavailable.status_code == 409
+    assert unavailable.json()["error"]["code"] == "idempotency_result_unavailable"
+
+
+def test_stream_idempotency_is_explicitly_rejected(client: TestClient) -> None:
+    response = client.post("/v1/responses", json={
+        "model": "local", "input": "stream", "stream": True,
+    }, headers={"X-LocalAI-Idempotency-Key": "idem-stream"})
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "idempotency_stream_not_supported"
+
+
+def test_corrupt_task_ledger_degrades_stats_without_overwrite(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path,
+) -> None:
+    ledger = tmp_path / "task-ledger.json"
+    ledger.write_text("{broken", encoding="utf-8")
+    monkeypatch.setattr(gw, "_task_supervisor", TaskSupervisor(ledger))
+    response = client.get("/gateway/stats")
+    assert response.status_code == 200
+    health = response.json()["task_supervisor"]
+    assert health["enabled"] is False
+    assert "refusing to overwrite" in health["error"]
+    assert ledger.read_text(encoding="utf-8") == "{broken"

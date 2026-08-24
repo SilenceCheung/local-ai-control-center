@@ -65,6 +65,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "session_state_ttl_s": 86400,
         "session_state_max_entries": 128,
         "budget_escalation_window_s": 1800,
+        # Built-in task referees may only inspect files below these roots.
+        # PROJECT_ROOT is always allowed; add other Agent workspaces explicitly.
+        "task_workspace_roots": [],
+        "task_state_max_entries": 512,
+        "task_terminal_ttl_s": 2592000,
     },
     "dflash": {
         "enabled": True,

@@ -6,7 +6,7 @@
 
 | 项 | 值 |
 |---|---|
-| 版本 | **v0.5.1-agent + long-horizon runtime hardening** · 2026-08-24 新增 64K 生产建议窗口、协议 incomplete 真值、隐私安全会话摘要、上下文/压缩/缓存指标；此前的协作取消、drain restart、stall watchdog 保留。`dist/Local AI.app` **0.5.1 (23)** ad-hoc（`adhoc,runtime`）。**不可发行** |
+| 版本 | **v0.5.1-agent + durable task supervisor** · 2026-08-24 在 64K/协议真值基础上新增持久 task ledger、检查点、resume、验收门禁与非流式幂等重放；此前的协作取消、drain restart、stall watchdog 保留。`dist/Local AI.app` **0.5.1 (23)** ad-hoc（`adhoc,runtime`）。**不可发行** |
 | 项目真实路径 | `~/AI/local-ai-control-center`（工作区 `Dflsh/local-ai-control-center` 是符号链接） |
 | Web 后台 | http://127.0.0.1:8787（**随 Local AI.app 会话**；默认 Quit 后释放，非登录常驻） |
 | 模型 API | http://127.0.0.1:8080/v1 · key `local` · 当前 model `Qwen3.8-27B-4bit`（`api.alias`；`alias_auto` 时随 Target 变） |
@@ -19,9 +19,9 @@
 | venv | `.venv`（Python 3.12.13，重建于 ~/AI 迁移后） |
 | 前端 | React+Vite+TS，构建产物 `frontend/dist`，由 Backend 静态托管 |
 | 配置唯一来源 | `config/config.yaml` |
-| 跨进程状态 | `data/runtime_state.json` · `data/gateway_stats.json` · `data/response_memory.json` · `data/lacc.db`(SQLite) |
+| 跨进程状态 | `data/runtime_state.json` · `data/gateway_stats.json` · `data/response_memory.json` · `data/task_ledger.json` · `data/lacc.db`(SQLite) |
 | launchd | `com.localai.controlcenter.{backend,gateway}`（`RunAtLoad=false`；KeepAlive 仅在 job 已 load 时崩溃拉起。默认 Quit 会 `bootout`） |
-| CLI | `~/.local/bin/local-ai {start,stop,restart,restart-gateway,status,benchmark,logs,open,app}`。改网关用 `restart-gateway` / `scripts/restart_gateway.sh`，**不要** `local-ai restart`（那会动 18080） |
+| CLI | `~/.local/bin/local-ai {start,stop,restart,restart-gateway,status,benchmark,logs,open,app,task}`。`task` 管理 durable ledger；改网关用 `restart-gateway` / `scripts/restart_gateway.sh`，**不要** `local-ai restart`（那会动 18080） |
 | 必检 | `.venv/bin/python -m pytest -q backend/tests` · `cd frontend && npm run build` · App：`bash scripts/test_swift.sh && bash scripts/build_app.sh`。客户端升级先跑 `.venv/bin/python scripts/check_agent_contracts.py`，再按需跑 `productivity_matrix.py`。2h/8h 长测由用户线下执行 `scripts/soak_production.py --hours 2|8`；本轮未执行，不能宣称长 soak 已过 |
 
 ## 接手必读（5 分钟）
@@ -33,10 +33,23 @@
 5. **菜单栏 App 消费 `/api`，同时拥有会话生命周期**：打开 App 拉起 8787/8080（不自动加载 27B）；Start 加载模型；Stop 只卸载；**默认 Quit 卸载模型并 bootout 控制面**（Settings 可「退出后保持 API」）。Swift 模型字段必须跟 `backend/api/routes.py` 的 snake_case JSON 对齐（`convertFromSnakeCase`）。构建只能走 `scripts/build_app.sh`。UI 字符串走 `Support/{en,zh-Hans}.lproj/Localizable.strings` + `L10n.t`；**必须显式加载 `.lproj` 包**（`system` 下任意 `zh*` 系统语言 → 简体），禁止只依赖 `Bundle.main` 自动匹配。Web 走 `frontend/src/i18n/`。可选覆盖写入 `config.yaml` 的 `ui.language`（App 在 **Settings** 改语言，菜单栏 Popover 不再放语言选择）。禁止写死 `/Users/<username>/...` 作为项目根。登录项启动的是 **App**，不是无界面 8787。**禁止** `pip install dflash` 覆盖 `dflash-mlx` 的 `dflash serve`。Fast 配方在 Settings：`heretic`（默认）与 `official_dflash2`。模型下载落到 `model_dirs` 里第一个非 HF hub 目录（默认 `~/.lmstudio/models/{org}/{name}`）；换库必须手动选文件夹或把文件夹拖到 Models / Settings General，禁止静默改路径。菜单栏状态图标必须是 **template SF Symbol**。Console 侧栏用 `HStack`+`List`，Models 检查器用页内 `HStack` 分栏，**禁止** `NavigationSplitView` / `HSplitView` / `.inspector` / `.searchable`（macOS 上会在后台线程建 `NSSplitViewController` 并 SIGABRT）。分发目标 Developer ID 公证（`scripts/notarize.sh`，profile `local-ai-notary` 或 `$NOTARY_PROFILE`），**不加 App Sandbox**。多层图标要 Icon Composer + Xcode，当前是单层 icns。
 6. **模型下载所有权与删除边界**：下载页只管理本 App 发起的任务，不能把其他软件下载留下的 `.part` 认领成“已暂停”。旧账本会与磁盘重新对账：外部已完成的 legacy 记录自动退场并触发模型库重扫；本 App 发起但被外部补完的任务标记 `completion_source=disk`。「从列表移除」只删账本；「清理下载残片」只删 `.part` 与 `.download-incomplete`；完整模型整目录删除只允许从「已安装」发起，API 要求 `scope=installed_model` + 精确 `confirm_model_id`。旧 `/models/pull/cancel` 等于暂停。
 7. **8080 是长周期 Agent 开发运行时**，不是聊天转发。协议与版本矩阵见 `docs/AGENT-COMPATIBILITY.md` + `config/agent-contracts.yaml`，运行时设计见 `docs/LONG-HORIZON-AGENT-RUNTIME.md`。上下文按真实 chat template 精确计数：当前物理硬上限 **131072**，但 Agent 日用建议 **65536**、**49152** 触发压缩，保留工具/输出余量；超硬限在占用 Metal 前返回 `context_length_exceeded`，绝不静默删 tool history。所有协议必须如实表达 `length`：Responses=`incomplete`、Anthropic=`max_tokens`、Chat=`finish_reason=length`。网关持久化 24h/128 个不可逆会话摘要，只存 token/缓存/终态，不存 prompt。默认 production 输出 4096，artifact 8192，deep 16384。重启按钮在有活动任务时进入 drain，空闲后再重载；不可观测时拒绝假定空闲。Fast 请求连续 180s 无进展并确认 3 次才自动回退 Safe。DFlash 安装后必须应用 `patches/dflash-mlx-cooperative-cancel.patch`；取消会关闭上游，`ctx.stop()` 在下一个 prefill chunk/decode boundary 生效，但 `hard_cancel=false`、`metal_interrupt=absent`。改网关用 `scripts/restart_gateway.sh`；Runtime 参数/补丁变更用 `/api/runtime/restart-when-idle`。
+8. **任务完成必须独立于模型停笔**：显式 `X-LocalAI-Task-ID` 会写 `data/task_ledger.json`；`stop` 只进入 `verifying`，全部 acceptance criteria 经 `/gateway/tasks/{id}/complete` 复核后才是 `completed`。checkpoint 只存 evidence digest。内置 referee 不执行 shell，只检查 `agent_runtime.task_workspace_roots` 白名单内的文件。`X-LocalAI-Idempotency-Key` 只支持非流式、正文只存内存 30 分钟；重启后宁可返回 `idempotency_result_unavailable`，也不重复执行可能已落盘的回合。接口/CLI 见 `docs/TASK-SUPERVISOR.md`。
 
 > **分发决策（2026-08-21）**：Developer ID + 公证继续作为 Track A 主版本，且保持无 Sandbox；Mac App Store 是 Track B 独立架构支线，必须独立 target、bundle id、entitlements、helper、文件权限与发布门禁。不得给 Track A 直接打开 Sandbox。完整边界见 `docs/DISTRIBUTION-STRATEGY.md`。
 
 ## §0 变更日志（倒序）
+
+### 0.0 · 2026-08-24 — Durable Task Supervisor（本轮当前事实）
+
+| 主题 | 已落地 | 证据 |
+|---|---|---|
+| 任务状态机 | task ID、持久 ledger、turn 自动映射、checkpoint、resume/cancel、512 条有界容量 | `backend/task_supervisor.py` + `/gateway/tasks*` |
+| 完成门禁 | `final_candidate` 仅 verifying；文件/外部 referee 全通过才 completed | task supervisor unit + HTTP tests |
+| 幂等恢复 | 非流式 30m 内存重放；冲突/重启后拒绝重复执行；流式明确不用伪重放 | gateway HTTP tests + Prometheus counters |
+| 隐私/安全 | prompt/tool log 不入 ledger；evidence 只存 digest；referee 不执行任意 shell | ledger inspection tests |
+| 本轮验证 | Python 158 passed / 1 skipped；三协议 27B 短链路 200；task restart 恢复；幂等重启后安全拒绝；Swift 5/5；前端 production；App ad-hoc | 本轮日志；未跑 2h/8h soak |
+
+**未做/不得宣称**：App 尚未增加任务健康可视化；现有第三方 Agent 不会自动产生 task ID，需由 wrapper/调用方显式采用；未执行 2h/8h soak。
 
 ### 0.0 · 2026-08-24 — Long-Horizon Agent Runtime（本轮当前事实）
 

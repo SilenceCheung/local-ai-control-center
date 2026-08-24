@@ -34,6 +34,11 @@ agent_runtime:
   session_state_ttl_s: 86400
   session_state_max_entries: 128
   budget_escalation_window_s: 1800
+  # Optional roots for durable task artifact verification. The project root is
+  # always allowed; the gateway never executes arbitrary test commands.
+  task_workspace_roots: []
+  task_state_max_entries: 512
+  task_terminal_ttl_s: 2592000  # 30 days; active tasks are never TTL-evicted
 dflash:
   enabled: true
   verify_mode: adaptive

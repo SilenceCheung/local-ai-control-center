@@ -38,6 +38,12 @@ Live evidence lives in `docs/AGENT-PRODUCTIVITY-EVIDENCE.md`.
   (`scripts/check_artifact_job.py`) is the create-file class; default live
   case is `empty_write_py`. `LACC_L6_FULL=1` runs HTML + glob-recover too.
   L3 yard covers edit-in-repo. L5 remains cancel/queue only.
+- Long jobs may opt into the durable task contract with
+  `X-LocalAI-Task-ID`. A model `stop` only moves the task to `verifying`;
+  `/gateway/tasks/{id}/complete` requires every file/external referee to pass.
+  Checkpoints retain evidence digests, not prompts or tool logs. Non-stream
+  retries may also use `X-LocalAI-Idempotency-Key`; streams recover through
+  task checkpoints because replaying a partial SSE would be dishonest.
 
 ## P0 — Claude Code / CodeG (Anthropic)
 

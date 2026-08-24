@@ -65,6 +65,35 @@ Messages 以及任何基于它们的 Agent 都可能受到影响。
 该状态用于诊断和安全升档，不用于伪造 Agent 的业务记忆。项目事实、决策和未完成
 事项仍应由 Agent 自身的压缩机制及仓库内持久文档承载。
 
+### 4. 持久任务控制面
+
+协议终态只负责一个模型回合，不能证明工程任务完成。需要长任务保障的调用方显式携带
+`X-LocalAI-Task-ID`；网关在 `data/task_ledger.json` 维护任务状态：
+
+`active → running → waiting_tool / waiting_continuation / interrupted / verifying → ready_to_complete → completed`
+
+- `final_candidate` 只进入 `verifying`，不会自动变成 `completed`。
+- checkpoint 支持 progress、artifact、tool、test、git、compaction、handoff，最多保留 64 条。
+- ledger 默认最多 512 个任务；active 任务绝不因 TTL 自动淘汰，已完成/取消任务保留 30 天，
+  容量满时只先清理最旧 terminal task。
+- checkpoint 只持久化 evidence digest，不保存 prompt、tool output 或测试日志。
+- 内置 referee 只检查白名单 workspace 下的文件存在、最小尺寸与 SHA-256；测试结果由外部
+  referee 显式报告，HTTP 控制面不执行任意命令。
+- 自动从 header 采用的任务可以稍后通过 `PUT /gateway/tasks/{id}/contract` 添加验收条件。
+- `complete` 必须重新核验全部 acceptance criteria，未通过返回 409。
+
+这是可选契约。没有 task header 的现有 Claude/Codex/OpenCode/Grok 请求仍保持原行为；
+网关不会猜测不同客户端的“任务边界”。
+
+### 5. 幂等与安全恢复
+
+非流式请求可显式携带 `X-LocalAI-Idempotency-Key`。相同 key + 相同请求在 30 分钟内
+重放内存结果，不再次占用 MLX；相同 key + 不同请求返回 conflict。响应正文不落盘，
+因此网关重启或 bounded cache 淘汰后返回 `idempotency_result_unavailable`，引导客户端
+检查任务 ledger/checkpoint，而不是盲目重做可能已产生文件副作用的回合。
+
+流式 SSE 不做伪重放；显式 idempotency key 会返回 400，流式恢复使用 task ID + checkpoint。
+
 ## 各 Agent 的接入策略
 
 - Codex：使用 Responses，并在 profile 中显式设置 `model_context_window=65536`
@@ -97,10 +126,11 @@ Messages 以及任何基于它们的 Agent 都可能受到影响。
 - 拆分硬上下文、建议上下文、压缩阈值，统一生成 Agent 配置。
 - 会话级连续预算耗尽触发 4K → 8K 一次性升档，并保留 450 秒 deadline。
 
-### P1：可观测和恢复（本轮已落地基础，后续 UI）
+### P1：可观测和恢复（控制面已落地，后续 UI）
 
 - 会话摘要、上下文压力、压缩推断、前缀变化、缓存命中/未命中 counters。
 - `/metrics` 使用低基数指标；`/gateway/stats` 提供逐请求和会话诊断。
+- 新增持久 task ledger、检查点、resume、验收门禁和非流式幂等结果重放。
 - App 后续增加“会话健康”视图：增长速度、预计到达压缩阈值时间、冷/热前缀、
   连续 incomplete、最近恢复动作。
 
@@ -111,6 +141,8 @@ Messages 以及任何基于它们的 Agent 都可能受到影响。
 - 基于实机数据决定是否增加 L1 cache entries。不能为了命中率盲目加缓存，避免统一内存
   压力反过来拖垮 Target、Draft 和 KV cache。
 - 多模型/多 Runtime 是后续容量扩展，不应在单 M5 Max 单槽稳定前提前复杂化。
+- App 的“会话健康/任务健康”仍是后续展示层；当前任务控制面已可通过 `/gateway/tasks`
+  与 `/gateway/stats.task_supervisor` 使用和审计。
 
 ## 明确不做
 

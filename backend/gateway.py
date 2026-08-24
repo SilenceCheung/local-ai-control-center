@@ -60,6 +60,7 @@ from backend.core.context_window import (
     count_chat_tokens,
 )
 from backend.core.state import pid_alive, read_state
+from backend.task_supervisor import TaskSupervisor, TaskSupervisorError
 
 app = FastAPI(title="Local AI Gateway", docs_url=None, redoc_url=None)
 
@@ -99,6 +100,19 @@ AUXILIARY_GRACE_S = max(
 )
 STREAM_DRAIN_TIMEOUT_S = max(
     2.0, float(os.environ.get("LOCALAI_STREAM_DRAIN_TIMEOUT_S", "30"))
+)
+IDEMPOTENCY_TTL_S = max(
+    60.0, float(os.environ.get("LOCALAI_IDEMPOTENCY_TTL_S", "1800"))
+)
+IDEMPOTENCY_MAX_ENTRIES = max(
+    1, int(os.environ.get("LOCALAI_IDEMPOTENCY_MAX_ENTRIES", "64"))
+)
+IDEMPOTENCY_RECORDS_MAX = max(
+    IDEMPOTENCY_MAX_ENTRIES,
+    int(os.environ.get("LOCALAI_IDEMPOTENCY_RECORDS_MAX", "256")),
+)
+IDEMPOTENCY_MAX_RESPONSE_BYTES = max(
+    1024, int(os.environ.get("LOCALAI_IDEMPOTENCY_MAX_RESPONSE_BYTES", "1048576"))
 )
 _TERMINAL_FINISH_RE = re.compile(
     rb'"finish_reason"\s*:\s*"(?:stop|length|tool_calls|content_filter)"'
@@ -278,6 +292,9 @@ stats: dict[str, Any] = {
         "cache_hits_total": 0,
         "cache_misses_total": 0,
         "tool_schema_warning_total": 0,
+        "idempotency_replays_total": 0,
+        "idempotency_conflicts_total": 0,
+        "idempotency_unavailable_total": 0,
         "last_queue_wait_ms": 0.0,
         "max_queue_wait_ms": 0.0,
         "queue_timeout_s": QUEUE_TIMEOUT_S,
@@ -288,10 +305,15 @@ stats: dict[str, Any] = {
     "recent_requests": [],
     # Privacy-safe, bounded session summaries. No prompt or tool output content.
     "sessions": {},
+    # Durable fingerprints prevent replay after the memory-only result body is
+    # evicted or the gateway restarts. No key, prompt, or response body stored.
+    "idempotency_records": {},
 }
 _inflight: dict[str, dict[str, Any]] = {}
 _upstream_start_tasks: dict[str, asyncio.Task[httpx.Response]] = {}
 _active_upstreams: dict[str, httpx.Response] = {}
+_task_supervisor = TaskSupervisor()
+_idempotent_results: dict[str, dict[str, Any]] = {}
 
 
 def _queue_wait_budget_s() -> float:
@@ -346,6 +368,8 @@ def _restore_persisted_observability() -> None:
         "context_critical_total", "client_compactions_observed_total",
         "prefix_changes_total", "cache_hits_total", "cache_misses_total",
         "tool_schema_warning_total",
+        "idempotency_replays_total", "idempotency_conflicts_total",
+        "idempotency_unavailable_total",
     ):
         try:
             stats["scheduler"][key] = max(0, int(old_scheduler.get(key) or 0))
@@ -373,6 +397,19 @@ def _restore_persisted_observability() -> None:
     ]
     valid.sort(key=lambda row: last_seen(row[1]), reverse=True)
     stats["sessions"] = dict(valid[:max_entries])
+    old_records = old.get("idempotency_records") if isinstance(old.get("idempotency_records"), dict) else {}
+    records: list[tuple[str, dict[str, Any]]] = []
+    for key, value in old_records.items():
+        if not isinstance(value, dict):
+            continue
+        try:
+            expires_at = float(value.get("expires_at") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if expires_at > now:
+            records.append((str(key), value))
+    records.sort(key=lambda row: float(row[1].get("completed_at") or 0.0), reverse=True)
+    stats["idempotency_records"] = dict(records[:IDEMPOTENCY_RECORDS_MAX])
     for key in ("last_queue_wait_ms", "max_queue_wait_ms"):
         try:
             stats["scheduler"][key] = max(0.0, float(old_scheduler.get(key) or 0.0))
@@ -483,8 +520,229 @@ def _new_trace(
         "tools": chat.get("tools"),
         "tool_choice": chat.get("tool_choice"),
     })
+    explicit_task = request.headers.get("x-localai-task-id")
+    if isinstance(explicit_task, str) and explicit_task.strip():
+        trace["task_id"] = explicit_task.strip()
+    idempotency_key = request.headers.get("x-localai-idempotency-key")
+    if isinstance(idempotency_key, str) and idempotency_key.strip():
+        trace["idempotency_key_fingerprint"] = _safe_fingerprint({
+            "agent": trace["agent"],
+            "dialect": dialect,
+            "key": idempotency_key.strip(),
+        })
     _inflight[trace["request_id"]] = trace
     return trace
+
+
+def _drop_unstarted_trace(trace: dict[str, Any]) -> None:
+    _inflight.pop(str(trace.get("request_id") or ""), None)
+
+
+def _idempotency_error(
+    trace: dict[str, Any], *, code: str, message: str, status_code: int = 409,
+    original_request_id: Any = None,
+) -> JSONResponse:
+    trace["status"] = "rejected"
+    trace["error_type"] = code
+    trace["turn_outcome"] = "rejected"
+    trace["continuation_required"] = False
+    _drop_unstarted_trace(trace)
+    headers = _trace_headers(trace)
+    if original_request_id:
+        headers["X-LocalAI-Original-Request-ID"] = str(original_request_id)
+    return JSONResponse(status_code=status_code, headers=headers, content={"error": {
+        "type": "local_idempotency_error",
+        "code": code,
+        "message": message,
+        "original_request_id": original_request_id,
+        "task_id": trace.get("task_id"),
+    }})
+
+
+def _prune_idempotent_results() -> None:
+    now = time.time()
+    expired = [key for key, row in _idempotent_results.items()
+               if float(row.get("expires_at") or 0) <= now]
+    for key in expired:
+        _idempotent_results.pop(key, None)
+    while len(_idempotent_results) > IDEMPOTENCY_MAX_ENTRIES:
+        oldest = min(
+            _idempotent_results,
+            key=lambda key: float(_idempotent_results[key].get("created_at") or 0),
+        )
+        _idempotent_results.pop(oldest, None)
+
+
+def _prune_idempotency_records() -> None:
+    records = stats.setdefault("idempotency_records", {})
+    if not isinstance(records, dict):
+        records = {}
+        stats["idempotency_records"] = records
+    now = time.time()
+    expired = [key for key, row in records.items()
+               if not isinstance(row, dict) or float(row.get("expires_at") or 0) <= now]
+    for key in expired:
+        records.pop(key, None)
+    while len(records) > IDEMPOTENCY_RECORDS_MAX:
+        oldest = min(
+            records,
+            key=lambda key: float((records.get(key) or {}).get("completed_at") or 0),
+        )
+        records.pop(oldest, None)
+
+
+def _idempotent_preflight(trace: dict[str, Any]) -> JSONResponse | None:
+    """Replay opt-in non-stream responses without running the model twice.
+
+    Response bodies are memory-only and expire quickly.  The durable stats keep
+    only request/result fingerprints; after a gateway restart the request is
+    rejected as ``result_unavailable`` instead of being executed twice.
+    """
+    key = str(trace.get("idempotency_key_fingerprint") or "")
+    if not key:
+        return None
+    if trace.get("stream"):
+        return _idempotency_error(
+            trace,
+            code="idempotency_stream_not_supported",
+            status_code=400,
+            message=(
+                "X-LocalAI-Idempotency-Key currently supports non-stream requests only. "
+                "Use X-LocalAI-Task-ID and checkpoints for resumable streams."
+            ),
+        )
+    for request_id, row in _inflight.items():
+        if request_id == trace.get("request_id"):
+            continue
+        if row.get("idempotency_key_fingerprint") != key:
+            continue
+        if row.get("request_fingerprint") != trace.get("request_fingerprint"):
+            stats["scheduler"]["idempotency_conflicts_total"] += 1
+            return _idempotency_error(
+                trace, code="idempotency_key_conflict",
+                message="The idempotency key is already attached to a different request.",
+                original_request_id=row.get("request_id"),
+            )
+        return _idempotency_error(
+            trace, code="idempotency_request_in_progress",
+            message="The idempotent request is still queued or running.",
+            original_request_id=row.get("request_id"),
+        )
+    _prune_idempotent_results()
+    cached = _idempotent_results.get(key)
+    if isinstance(cached, dict):
+        if cached.get("request_fingerprint") != trace.get("request_fingerprint"):
+            stats["scheduler"]["idempotency_conflicts_total"] += 1
+            return _idempotency_error(
+                trace, code="idempotency_key_conflict",
+                message="The idempotency key is already attached to a different request.",
+                original_request_id=cached.get("request_id"),
+            )
+        stats["scheduler"]["idempotency_replays_total"] += 1
+        trace["idempotent_replay"] = True
+        _drop_unstarted_trace(trace)
+        headers = dict(cached.get("headers") or {})
+        headers.update(_trace_headers(trace))
+        headers["X-LocalAI-Idempotent-Replay"] = "true"
+        headers["X-LocalAI-Original-Request-ID"] = str(cached.get("request_id") or "")
+        return JSONResponse(
+            status_code=int(cached.get("status_code") or 200),
+            content=cached.get("content"), headers=headers,
+        )
+    # A durable fingerprint without an in-memory body means the gateway was
+    # restarted or the bounded replay cache evicted the result. Do not execute
+    # a potentially side-effecting turn again.
+    _prune_idempotency_records()
+    record = (stats.get("idempotency_records") or {}).get(key)
+    if isinstance(record, dict):
+        row = record
+        if row.get("request_fingerprint") != trace.get("request_fingerprint"):
+            stats["scheduler"]["idempotency_conflicts_total"] += 1
+            return _idempotency_error(
+                trace, code="idempotency_key_conflict",
+                message="The idempotency key is already attached to a different request.",
+                original_request_id=row.get("request_id"),
+            )
+        stats["scheduler"]["idempotency_unavailable_total"] += 1
+        return _idempotency_error(
+            trace, code="idempotency_result_unavailable",
+            message=(
+                "This request already finished but its memory-only response was evicted or the "
+                "gateway restarted. Inspect the task ledger/checkpoints instead of rerunning it."
+            ),
+            original_request_id=row.get("request_id"),
+        )
+    return None
+
+
+def _remember_idempotent_json(
+    trace: dict[str, Any], content: Any, *, status_code: int = 200,
+) -> None:
+    key = str(trace.get("idempotency_key_fingerprint") or "")
+    if not key or status_code >= 400:
+        return
+    try:
+        encoded = json.dumps(content, ensure_ascii=False, default=str).encode("utf-8")
+    except (TypeError, ValueError):
+        return
+    records = stats.setdefault("idempotency_records", {})
+    if not isinstance(records, dict):
+        records = {}
+        stats["idempotency_records"] = records
+    records[key] = {
+        "request_id": trace.get("request_id"),
+        "request_fingerprint": trace.get("request_fingerprint"),
+        "task_id": trace.get("task_id"),
+        "completed_at": time.time(),
+        "expires_at": time.time() + IDEMPOTENCY_TTL_S,
+    }
+    _prune_idempotency_records()
+    if len(encoded) > IDEMPOTENCY_MAX_RESPONSE_BYTES:
+        trace["idempotency_result_cached"] = False
+        trace["idempotency_result_reason"] = "response_too_large"
+        _flush_stats()
+        return
+    _idempotent_results[key] = {
+        "request_id": trace.get("request_id"),
+        "request_fingerprint": trace.get("request_fingerprint"),
+        "status_code": status_code,
+        "content": content,
+        "headers": _trace_headers(trace),
+        "created_at": time.time(),
+        "expires_at": time.time() + IDEMPOTENCY_TTL_S,
+    }
+    trace["idempotency_result_cached"] = True
+    _prune_idempotent_results()
+    _flush_stats()
+
+
+def _attach_task_or_reject(trace: dict[str, Any]) -> JSONResponse | None:
+    """Attach an opt-in task before inference starts.
+
+    Existing clients remain unaffected because no task is created without the
+    explicit header.  Invalid/terminal task contracts fail before occupying
+    the single MLX slot.
+    """
+    task_id = trace.get("task_id")
+    if not task_id:
+        return None
+    try:
+        task = _task_supervisor.attach_request(str(task_id), trace)
+    except TaskSupervisorError as exc:
+        trace["status"] = "rejected"
+        trace["error_type"] = "task_contract_error"
+        trace["turn_outcome"] = "rejected"
+        trace["continuation_required"] = False
+        _inflight.pop(str(trace.get("request_id") or ""), None)
+        return JSONResponse(status_code=409, content={"error": {
+            "message": str(exc),
+            "type": "local_task_error",
+            "code": "task_contract_error",
+            "task_id": task_id,
+        }}, headers=_trace_headers(trace))
+    trace["task_state"] = task.get("state")
+    trace["task_revision"] = task.get("revision")
+    return None
 
 
 def _message_text(message: dict[str, Any]) -> str:
@@ -889,6 +1147,16 @@ async def _finish_trace(
         stats["scheduler"]["cache_misses_total"] = int(
             stats["scheduler"].get("cache_misses_total") or 0
         ) + 1
+    task_id = trace.get("task_id")
+    if task_id:
+        try:
+            task = _task_supervisor.finish_turn(str(task_id), trace)
+            trace["task_state"] = task.get("state")
+            trace["task_revision"] = task.get("revision")
+            trace["task_completion_verified"] = bool(task.get("completion_verified"))
+        except TaskSupervisorError as exc:
+            # Observability must never turn a valid model response into a 5xx.
+            trace["task_supervisor_error"] = str(exc)
     _update_session_summary(trace)
     recent = deque(stats.get("recent_requests") or [], maxlen=RECENT_REQUESTS_MAX)
     recent.append(trace)
@@ -1101,6 +1369,16 @@ def _trace_headers(trace: dict[str, Any] | None) -> dict[str, str]:
         headers["X-LocalAI-Compaction-Recommended"] = "true"
     if trace.get("session_turn"):
         headers["X-LocalAI-Session-Turn"] = str(trace["session_turn"])
+    if trace.get("task_id"):
+        headers["X-LocalAI-Task-ID"] = str(trace["task_id"])
+    if trace.get("task_state"):
+        headers["X-LocalAI-Task-State"] = str(trace["task_state"])
+    if trace.get("task_revision") is not None:
+        headers["X-LocalAI-Task-Revision"] = str(trace["task_revision"])
+    if trace.get("task_completion_verified") is not None:
+        headers["X-LocalAI-Task-Completion-Verified"] = (
+            "true" if trace.get("task_completion_verified") else "false"
+        )
     if trace.get("token_count_method"):
         headers["X-LocalAI-Token-Count-Method"] = str(trace["token_count_method"])
     if trace.get("tool_schema_pressure") and trace.get("tool_schema_pressure") != "normal":
@@ -1243,7 +1521,143 @@ async def gateway_stats() -> dict[str, Any]:
         sched["agent_output_budget"] = artifact
         sched["production_max_tokens"] = production
         sched["deep_max_tokens"] = deep
-    return {**stats, "inflight_requests": inflight}
+    try:
+        tasks = _task_supervisor.list(limit=200)
+        task_states: dict[str, int] = {}
+        for task in tasks:
+            state = str(task.get("state") or "unknown")
+            task_states[state] = task_states.get(state, 0) + 1
+        task_health: dict[str, Any] = {
+            "enabled": True,
+            "tracked_tasks": len(tasks),
+            "states": task_states,
+            "completion_requires_verification": True,
+        }
+    except TaskSupervisorError as exc:
+        task_health = {
+            "enabled": False,
+            "tracked_tasks": None,
+            "states": {},
+            "completion_requires_verification": True,
+            "error": str(exc),
+        }
+    return {
+        **stats,
+        "inflight_requests": inflight,
+        "task_supervisor": task_health,
+    }
+
+
+def _task_error(exc: TaskSupervisorError, *, status_code: int = 400) -> JSONResponse:
+    return JSONResponse(status_code=status_code, content={"error": {
+        "type": "local_task_error",
+        "code": "task_contract_error",
+        "message": str(exc),
+    }})
+
+
+@app.post("/gateway/tasks")
+async def create_gateway_task(request: Request) -> Response:
+    body, err = await _read_json(request)
+    if err:
+        return err
+    assert body is not None
+    try:
+        task = _task_supervisor.create(body)
+    except TaskSupervisorError as exc:
+        return _task_error(exc, status_code=409 if "already exists" in str(exc) else 400)
+    return JSONResponse(status_code=201, content=task)
+
+
+@app.get("/gateway/tasks")
+async def list_gateway_tasks(limit: int = 50) -> dict[str, Any]:
+    tasks = _task_supervisor.list(limit=limit)
+    return {"object": "list", "data": tasks, "count": len(tasks)}
+
+
+@app.get("/gateway/tasks/{task_id}")
+async def get_gateway_task(task_id: str) -> Response:
+    try:
+        task = _task_supervisor.get(task_id)
+    except TaskSupervisorError as exc:
+        return _task_error(exc)
+    if task is None:
+        return JSONResponse(status_code=404, content={"error": {
+            "type": "not_found_error", "code": "task_not_found",
+            "message": "The task does not exist.",
+        }})
+    return JSONResponse(content=task)
+
+
+@app.put("/gateway/tasks/{task_id}/contract")
+async def set_gateway_task_contract(task_id: str, request: Request) -> Response:
+    body, err = await _read_json(request)
+    if err:
+        return err
+    assert body is not None
+    try:
+        task = _task_supervisor.set_contract(task_id, body)
+    except TaskSupervisorError as exc:
+        return _task_error(exc, status_code=404 if str(exc) == "task not found" else 409)
+    return JSONResponse(content=task)
+
+
+@app.post("/gateway/tasks/{task_id}/checkpoints")
+async def checkpoint_gateway_task(task_id: str, request: Request) -> Response:
+    body, err = await _read_json(request)
+    if err:
+        return err
+    assert body is not None
+    try:
+        task = _task_supervisor.checkpoint(task_id, body)
+    except TaskSupervisorError as exc:
+        return _task_error(exc, status_code=404 if str(exc) == "task not found" else 409)
+    return JSONResponse(content=task)
+
+
+@app.post("/gateway/tasks/{task_id}/resume")
+async def resume_gateway_task(task_id: str) -> Response:
+    try:
+        task = _task_supervisor.resume(task_id)
+    except TaskSupervisorError as exc:
+        return _task_error(exc, status_code=404 if str(exc) == "task not found" else 409)
+    return JSONResponse(content=task)
+
+
+@app.post("/gateway/tasks/{task_id}/cancel")
+async def cancel_gateway_task(task_id: str) -> Response:
+    try:
+        task = _task_supervisor.cancel(task_id)
+    except TaskSupervisorError as exc:
+        return _task_error(exc, status_code=404 if str(exc) == "task not found" else 409)
+    return JSONResponse(content=task)
+
+
+@app.post("/gateway/tasks/{task_id}/verify")
+async def verify_gateway_task(task_id: str, request: Request) -> Response:
+    body, err = await _read_json(request)
+    if err:
+        return err
+    assert body is not None
+    try:
+        task = _task_supervisor.verify(task_id, body.get("reports"))
+    except TaskSupervisorError as exc:
+        return _task_error(exc, status_code=404 if str(exc) == "task not found" else 400)
+    return JSONResponse(content=task)
+
+
+@app.post("/gateway/tasks/{task_id}/complete")
+async def complete_gateway_task(task_id: str, request: Request) -> Response:
+    body, err = await _read_json(request)
+    if err:
+        return err
+    assert body is not None
+    try:
+        task = _task_supervisor.complete(task_id, body.get("reports"))
+    except TaskSupervisorError as exc:
+        status_code = 404 if str(exc) == "task not found" else 409
+        return _task_error(exc, status_code=status_code)
+    return JSONResponse(content=task)
 
 
 @app.get("/metrics")
@@ -1290,6 +1704,12 @@ async def prometheus_metrics() -> Response:
         f"localai_gateway_cache_misses_total {int(sched.get('cache_misses_total') or 0)}",
         "# TYPE localai_gateway_tool_schema_warning_total counter",
         f"localai_gateway_tool_schema_warning_total {int(sched.get('tool_schema_warning_total') or 0)}",
+        "# TYPE localai_gateway_idempotency_replays_total counter",
+        f"localai_gateway_idempotency_replays_total {int(sched.get('idempotency_replays_total') or 0)}",
+        "# TYPE localai_gateway_idempotency_conflicts_total counter",
+        f"localai_gateway_idempotency_conflicts_total {int(sched.get('idempotency_conflicts_total') or 0)}",
+        "# TYPE localai_gateway_idempotency_unavailable_total counter",
+        f"localai_gateway_idempotency_unavailable_total {int(sched.get('idempotency_unavailable_total') or 0)}",
         "# TYPE localai_gateway_queue_wait_milliseconds gauge",
         f"localai_gateway_queue_wait_milliseconds {float(sched.get('last_queue_wait_ms') or 0):.3f}",
     ]
@@ -1847,6 +2267,10 @@ async def _handle_chat(request: Request) -> Response:
     chat.pop("_forced_tool", None)
     trace = _new_trace(request, dialect="chat_completions", body=body, chat=chat)
     _apply_request_policy(request, chat, trace)
+    if idempotent := _idempotent_preflight(trace):
+        return idempotent
+    if task_error := _attach_task_or_reject(trace):
+        return task_error
     if context_error := await _admit_context_or_reject(chat, trace):
         return context_error
     _begin_request()
@@ -1897,6 +2321,7 @@ async def _handle_chat(request: Request) -> Response:
         )
         _end_request()
         if payload is not None:
+            _remember_idempotent_json(trace, payload, status_code=upstream.status_code)
             return JSONResponse(
                 status_code=upstream.status_code, content=payload, headers=_trace_headers(trace)
             )
@@ -1927,6 +2352,10 @@ async def _handle_responses(request: Request) -> Response:
     _ = forced
     trace = _new_trace(request, dialect="responses", body=body, chat=chat)
     _apply_request_policy(request, chat, trace)
+    if idempotent := _idempotent_preflight(trace):
+        return idempotent
+    if task_error := _attach_task_or_reject(trace):
+        return task_error
     if context_error := await _admit_context_or_reject(chat, trace):
         return context_error
     _begin_request()
@@ -1980,6 +2409,7 @@ async def _handle_responses(request: Request) -> Response:
         remember_turn(resp, chat, payload)
         await _finish_trace(trace, status="completed")
         _end_request()
+        _remember_idempotent_json(trace, resp)
         return JSONResponse(content=resp, headers=_trace_headers(trace))
     except ValueError:
         await _finish_trace(trace, status="error", error_type="invalid_upstream_json")
@@ -2011,6 +2441,10 @@ async def _handle_messages(request: Request) -> Response:
     chat.pop("_forced_tool", None)
     trace = _new_trace(request, dialect="anthropic_messages", body=body, chat=chat)
     _apply_request_policy(request, chat, trace)
+    if idempotent := _idempotent_preflight(trace):
+        return idempotent
+    if task_error := _attach_task_or_reject(trace):
+        return task_error
     if context_error := await _admit_context_or_reject(chat, trace):
         return context_error
     _begin_request()
@@ -2064,12 +2498,14 @@ async def _handle_messages(request: Request) -> Response:
             trace["finish_reason"] = finish
         await _finish_trace(trace, status="completed")
         _end_request()
+        translated = chat_to_messages(
+            payload,
+            public_model=public,
+            budget_clipped=bool(trace.get("budget_clipped")),
+        )
+        _remember_idempotent_json(trace, translated)
         return JSONResponse(
-            content=chat_to_messages(
-                payload,
-                public_model=public,
-                budget_clipped=bool(trace.get("budget_clipped")),
-            ), headers=_trace_headers(trace)
+            content=translated, headers=_trace_headers(trace)
         )
     except ValueError:
         await _finish_trace(trace, status="error", error_type="invalid_upstream_json")
@@ -2101,6 +2537,10 @@ async def completions(request: Request) -> Response:
     if "model" in body:
         body["model"] = _resolve_model_name(body.get("model") if isinstance(body.get("model"), str) else None)
     trace = _new_trace(request, dialect="legacy_completions", body=body, chat=body)
+    if idempotent := _idempotent_preflight(trace):
+        return idempotent
+    if task_error := _attach_task_or_reject(trace):
+        return task_error
     if context_error := await _admit_context_or_reject(body, trace):
         return context_error
     _begin_request()
@@ -2119,7 +2559,9 @@ async def completions(request: Request) -> Response:
         )
         _end_request()
         try:
-            return JSONResponse(status_code=r.status_code, content=r.json(), headers=_trace_headers(trace))
+            payload = r.json()
+            _remember_idempotent_json(trace, payload, status_code=r.status_code)
+            return JSONResponse(status_code=r.status_code, content=payload, headers=_trace_headers(trace))
         except ValueError:
             return Response(content=r.content, status_code=r.status_code, headers=_trace_headers(trace))
         finally:

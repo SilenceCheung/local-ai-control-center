@@ -18,6 +18,7 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 BACKEND = "http://127.0.0.1:8787"
+GATEWAY = "http://127.0.0.1:8080"
 VENV_PY = PROJECT_ROOT / ".venv" / "bin" / "python"
 
 
@@ -28,6 +29,28 @@ def _req(method: str, path: str, body: dict | None = None, timeout: int = 330):
                                  headers={"content-type": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read())
+
+
+def _gateway_req(method: str, path: str, body: dict | None = None, timeout: int = 30):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(
+        GATEWAY + path, data=data, method=method,
+        headers={"content-type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            return json.loads(response.read())
+    except urllib.error.HTTPError as exc:
+        payload = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"gateway HTTP {exc.code}: {payload}") from exc
+
+
+def _json_file(path: str) -> dict:
+    with open(path, encoding="utf-8") as handle:
+        payload = json.load(handle)
+    if not isinstance(payload, dict):
+        raise ValueError(f"{path} must contain a JSON object")
+    return payload
 
 
 def _backend_up() -> bool:
@@ -251,6 +274,47 @@ def cmd_app() -> int:
     return 0
 
 
+def cmd_task(argv: list[str]) -> int:
+    """Durable task control without teaching the gateway to execute shell."""
+    usage = (
+        "usage:\n"
+        "  local-ai task create MANIFEST.json\n"
+        "  local-ai task list\n"
+        "  local-ai task status TASK_ID\n"
+        "  local-ai task checkpoint TASK_ID CHECKPOINT.json\n"
+        "  local-ai task resume TASK_ID\n"
+        "  local-ai task cancel TASK_ID\n"
+        "  local-ai task verify TASK_ID [REPORTS.json]\n"
+        "  local-ai task complete TASK_ID [REPORTS.json]"
+    )
+    if not argv:
+        print(usage, file=sys.stderr)
+        return 2
+    action = argv[0]
+    if action == "create" and len(argv) == 2:
+        result = _gateway_req("POST", "/gateway/tasks", _json_file(argv[1]))
+    elif action == "list" and len(argv) == 1:
+        result = _gateway_req("GET", "/gateway/tasks")
+    elif action == "status" and len(argv) == 2:
+        result = _gateway_req("GET", f"/gateway/tasks/{argv[1]}")
+    elif action == "checkpoint" and len(argv) == 3:
+        result = _gateway_req(
+            "POST", f"/gateway/tasks/{argv[1]}/checkpoints", _json_file(argv[2]),
+        )
+    elif action == "resume" and len(argv) == 2:
+        result = _gateway_req("POST", f"/gateway/tasks/{argv[1]}/resume")
+    elif action == "cancel" and len(argv) == 2:
+        result = _gateway_req("POST", f"/gateway/tasks/{argv[1]}/cancel")
+    elif action in {"verify", "complete"} and len(argv) in {2, 3}:
+        body = _json_file(argv[2]) if len(argv) == 3 else {}
+        result = _gateway_req("POST", f"/gateway/tasks/{argv[1]}/{action}", body)
+    else:
+        print(usage, file=sys.stderr)
+        return 2
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
 def main() -> int:
     cmds = {
         "start": cmd_start, "stop": cmd_stop, "restart": cmd_restart,
@@ -258,8 +322,14 @@ def main() -> int:
         "status": cmd_status, "benchmark": cmd_benchmark,
         "logs": cmd_logs, "open": cmd_open, "app": cmd_app,
     }
+    if len(sys.argv) >= 2 and sys.argv[1] == "task":
+        try:
+            return cmd_task(sys.argv[2:])
+        except (OSError, ValueError, RuntimeError, urllib.error.URLError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
     if len(sys.argv) < 2 or sys.argv[1] not in cmds:
-        print("usage: local-ai {start|stop|restart|restart-gateway|status|benchmark|logs|open|app}")
+        print("usage: local-ai {start|stop|restart|restart-gateway|status|benchmark|logs|open|app|task}")
         return 2
     try:
         return cmds[sys.argv[1]]()

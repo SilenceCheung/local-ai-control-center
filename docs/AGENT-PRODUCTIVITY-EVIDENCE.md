@@ -14,7 +14,7 @@ This file is the only live signature. `docs/PRODUCTION-AGENT-VALIDATION.md` and 
 | L3 | pass |  |
 | L4 | pass | 20 serial completions is a session-stability gate, not a production signature. |
 | L5 | pass | queued/prefill/decode cancel measured. Metal 10s hard stop is not claimed. |
-| L6 | pass | 1/1 create-file cases landed |
+| L6 | pass | 3/3 create-file cases landed |
 
 ## P0 clients
 
